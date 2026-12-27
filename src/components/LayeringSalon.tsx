@@ -36,7 +36,7 @@ export const LayeringSalon: FC<LayeringSalonProps> = ({ products, onAddToCart, o
   const [notification, setNotification] = useState<string | null>(null);
 
   // Filter out sets or duplicate same products for better blending choices
-  const mixableProducts = products.filter(p => !p.id.includes("set") && !p.id.includes("custom"));
+  const mixableProducts = products.filter(p => p && !(p.id || "").includes("set") && !(p.id || "").includes("custom"));
 
   const selectedP1 = products.find(p => p.id === selectedP1Id) || mixableProducts[0] || products[0];
   const selectedP2 = products.find(p => p.id === selectedP2Id) || mixableProducts[4] || mixableProducts[1] || products[1];

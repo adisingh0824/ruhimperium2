@@ -67,24 +67,28 @@ export default function CategorySlider({ collections = [], onSelectCategory, sel
     });
   };
 
+  const safeCollections = Array.isArray(collections)
+    ? collections.filter((c): c is Collection => Boolean(c && typeof c === "object" && (c.id || c.name)))
+    : [];
+
   // Merge dynamic admin collections with default items
   // This allows the admin to edit titles, taglines, and cover photos live from the Admin Panel
 // Merge collections with default items, but hide defaults that have been removed via admin panel
 // We only keep a default item if it exists in the current collections list (by id or name)
 const dynamicItems = CATEGORY_ITEMS.filter((defaultItem) => {
-  const exists = collections.some(
+  const exists = safeCollections.some(
     (c) =>
-      c.id.toLowerCase() === defaultItem.id.toLowerCase() ||
-      c.name.toLowerCase() === defaultItem.title.toLowerCase() ||
-      (defaultItem.id === "Ruh / Absolute Oil" && (c.id.includes("absolute") || c.name.toLowerCase().includes("absolute")))
+      (c.id || "").toLowerCase() === defaultItem.id.toLowerCase() ||
+      (c.name || "").toLowerCase() === defaultItem.title.toLowerCase() ||
+      (defaultItem.id === "Ruh / Absolute Oil" && ((c.id || "").includes("absolute") || (c.name || "").toLowerCase().includes("absolute")))
   );
   return exists;
 }).map((defaultItem) => {
-  const adminCol = collections.find(
+  const adminCol = safeCollections.find(
     (c) =>
-      c.id.toLowerCase() === defaultItem.id.toLowerCase() ||
-      c.name.toLowerCase() === defaultItem.title.toLowerCase() ||
-      (defaultItem.id === "Ruh / Absolute Oil" && (c.id.includes("absolute") || c.name.toLowerCase().includes("absolute")))
+      (c.id || "").toLowerCase() === defaultItem.id.toLowerCase() ||
+      (c.name || "").toLowerCase() === defaultItem.title.toLowerCase() ||
+      (defaultItem.id === "Ruh / Absolute Oil" && ((c.id || "").includes("absolute") || (c.name || "").toLowerCase().includes("absolute")))
   );
   if (adminCol) {
     return {
@@ -100,19 +104,19 @@ const dynamicItems = CATEGORY_ITEMS.filter((defaultItem) => {
 });
 
   // Also include any extra custom collections the admin stamped in the Admin Panel
-  const extraCollections = collections
+  const extraCollections = safeCollections
     .filter(
       (c) =>
         !CATEGORY_ITEMS.some(
           (d) =>
-            d.id.toLowerCase() === c.id.toLowerCase() ||
-            d.title.toLowerCase() === c.name.toLowerCase() ||
-            (d.id === "Ruh / Absolute Oil" && (c.id.includes("absolute") || c.name.toLowerCase().includes("absolute")))
+            d.id.toLowerCase() === (c.id || "").toLowerCase() ||
+            d.title.toLowerCase() === (c.name || "").toLowerCase() ||
+            (d.id === "Ruh / Absolute Oil" && ((c.id || "").includes("absolute") || (c.name || "").toLowerCase().includes("absolute")))
         )
     )
     .map((c) => ({
-      id: c.id,
-      title: c.name,
+      id: c.id || c.name,
+      title: c.name || c.id,
       tagline: c.tag || "Bespoke Collection",
       image: c.image || FALLBACK_IMAGE,
       count: c.count || "Signature Blend"

@@ -110,13 +110,25 @@ export const DEFAULT_COLLECTIONS: Collection[] = [
 
 export const mergeWithDefaultCollections = (list: Collection[]): Collection[] => {
   if (!Array.isArray(list) || list.length === 0) return DEFAULT_COLLECTIONS;
-  return list.map(c => {
+  const valid = list.filter((c): c is Collection => Boolean(c && typeof c === "object" && c.id && c.name));
+  if (valid.length === 0) return DEFAULT_COLLECTIONS;
+  return valid.map(c => {
     if (c.image && (c.image.includes("photo-1595151830531-2974eb3a13d7") || c.image.includes("1595151830531"))) {
       return { ...c, image: "https://images.unsplash.com/photo-1608571423902-eed4a5ad8108?auto=format&fit=crop&q=80&w=800" };
     }
     return c;
   });
 };
+
+export function safeJsonParse<T>(raw: string | null, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
 
 export const safeStorage = {
   getItem: (key: string): string | null => {
@@ -143,7 +155,61 @@ export const safeStorage = {
   }
 };
 
+export function normalizeProduct(raw: any, fallbackId?: string): Product | null {
+  if (!raw || typeof raw !== "object") return null;
+  const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : (fallbackId || "");
+  if (!id) return null;
+  const price = Number(raw.price) || 0;
+  const salePrice = Number(raw.salePrice ?? price) || 0;
+  const size = typeof raw.size === "string" ? raw.size : "";
+
+  let variants = Array.isArray(raw.variants) ? raw.variants.filter((v: any) => v && typeof v === "object") : [];
+  if (variants.length === 0) {
+    if (size.includes('12 ml')) {
+      variants = [
+        { size: '12ML Roll On', price, salePrice },
+        { size: '6ML Roll On', price: Math.round(price * 0.55), salePrice: Math.round(salePrice * 0.55) },
+        { size: '3ML Roll On', price: Math.round(price * 0.3), salePrice: Math.round(salePrice * 0.3) },
+      ];
+    } else if (size.includes('50 ml')) {
+      variants = [
+        { size: '50ML Spray', price, salePrice },
+        { size: '10ML Travel Spray', price: Math.round(price * 0.25), salePrice: Math.round(salePrice * 0.25) },
+      ];
+    } else {
+      variants = [{ size: size || 'Standard', price, salePrice }];
+    }
+  }
+
+  return {
+    ...raw,
+    id,
+    name: typeof raw.name === "string" ? raw.name : "",
+    tagline: typeof raw.tagline === "string" ? raw.tagline : "",
+    category: typeof raw.category === "string" ? raw.category : "",
+    description: typeof raw.description === "string" ? raw.description : "",
+    story: typeof raw.story === "string" ? raw.story : "",
+    size,
+    image: typeof raw.image === "string" ? raw.image : "",
+    price,
+    salePrice,
+    rating: Number(raw.rating) || 5,
+    reviewsCount: Number(raw.reviewsCount) || 0,
+    ingredients: Array.isArray(raw.ingredients) ? raw.ingredients.filter((x: any) => typeof x === "string") : [],
+    galleryImages: Array.isArray(raw.galleryImages) ? raw.galleryImages : [],
+    notes: {
+      top: Array.isArray(raw.notes?.top) ? raw.notes.top.filter((x: any) => typeof x === "string") : [],
+      heart: Array.isArray(raw.notes?.heart) ? raw.notes.heart.filter((x: any) => typeof x === "string") : [],
+      base: Array.isArray(raw.notes?.base) ? raw.notes.base.filter((x: any) => typeof x === "string") : [],
+    },
+    variants,
+  } as Product;
+}
+
 export function cleanForFirestore<T>(data: T): T {
+  if (data === undefined || data === null) {
+    return null as unknown as T;
+  }
   return JSON.parse(JSON.stringify(data, (_, value) => {
     if (value === undefined) return null;
     return value;
@@ -198,7 +264,10 @@ export default function App() {
       try {
         const parsed = JSON.parse(cached);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed;
+          const normalized = parsed
+            .map((item) => normalizeProduct(item))
+            .filter((p): p is Product => p !== null);
+          if (normalized.length > 0) return normalized;
         }
       } catch (e) {
         // Fall through to defaults
@@ -286,28 +355,38 @@ export default function App() {
 
   // Firestore live sync for FAQs
   useEffect(() => {
-    const unsubscribe = onSnapshot(collection(db, "faqs"), async (snap) => {
-      if (!snap.empty) {
-        if (writeLockRef.current["faqs"]) return;
-        const list: FAQItem[] = [];
-        snap.forEach((d) => list.push(d.data() as FAQItem));
-        setFaqs(list);
-      } else {
-        // initialize with defaults if collection empty
-        if (initPendingRef.current["faqs"]) return;
-        initPendingRef.current["faqs"] = true;
-        try {
-          const batch = writeBatch(db);
-          for (const f of DEFAULT_FAQS) {
-            batch.set(doc(db, "faqs", f.id), f);
+    const unsubscribe = onSnapshot(
+      collection(db, "faqs"),
+      async (snap) => {
+        if (!snap.empty) {
+          if (writeLockRef.current["faqs"]) return;
+          const list: FAQItem[] = [];
+          snap.forEach((d) => {
+            const raw = d.data() as FAQItem;
+            if (raw && typeof raw === "object") {
+              list.push({ ...raw, id: raw.id || d.id });
+            }
+          });
+          if (list.length > 0) setFaqs(list);
+        } else {
+          // Only auto-seed defaults when authenticated as admin
+          if (!isAdminLoggedInRef.current || initPendingRef.current["faqs"]) return;
+          initPendingRef.current["faqs"] = true;
+          try {
+            await ensureAdminAuth();
+            const batch = writeBatch(db);
+            for (const f of DEFAULT_FAQS) {
+              batch.set(doc(db, "faqs", f.id), f);
+            }
+            await withTimeout(batch.commit());
+          } catch (e) {
+            console.error("Error initializing FAQs:", e);
+            initPendingRef.current["faqs"] = false;
           }
-          await batch.commit();
-        } catch (e) {
-          console.error("Error initializing FAQs:", e);
-          initPendingRef.current["faqs"] = false;
         }
-      }
-    }, (err) => handleFirestoreError("faqs", err));
+      },
+      (err) => handleFirestoreError("faqs", err)
+    );
 
     return () => unsubscribe();
   }, []);
@@ -319,16 +398,18 @@ export default function App() {
     const sanitized = cleanForFirestore(
       typeof newVal === "function" ? newVal(faqs) : newVal
     );
+    setFaqs(sanitized);
+    safeStorage.setItem("ruh-faqs", JSON.stringify(sanitized));
     writeLockRef.current["faqs"] = true;
     try {
+      await ensureAdminAuth();
       const batch = writeBatch(db);
       // delete existing docs
       const snap = await getDocs(collection(db, "faqs"));
       snap.forEach((docSnap) => batch.delete(docSnap.ref));
       // write new list
       sanitized.forEach((f) => batch.set(doc(db, "faqs", f.id), f));
-      await batch.commit();
-      setFaqs(sanitized);
+      await withTimeout(batch.commit());
     } catch (e) {
       console.error("Error updating FAQs:", e);
       handleFirestoreWriteCatch(e, "faqs");
@@ -640,6 +721,10 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     const cached = safeStorage.getItem("ruh-admin-logged-in");
     return cached === "true";
   });
+  const isAdminLoggedInRef = useRef<boolean>(isAdminLoggedIn);
+  useEffect(() => {
+    isAdminLoggedInRef.current = isAdminLoggedIn;
+  }, [isAdminLoggedIn]);
 
   // Dynamic orders ledger:
   // - Admin sees all orders from Firestore.
@@ -691,8 +776,7 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
   const [users, setUsers] = useState<UserAccount[]>([]);
 
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(() => {
-    const cached = safeStorage.getItem("ruh-current-user");
-    return cached ? JSON.parse(cached) : null;
+    return safeJsonParse<UserAccount | null>(safeStorage.getItem("ruh-current-user"), null);
   });
 
   const [isLoungeOpen, setIsLoungeOpen] = useState(false);
@@ -718,8 +802,8 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
 
   // Cart state loaded from safeStorage for persistent travel logs!
   const [cart, setCart] = useState<CartItem[]>(() => {
-    const cached = safeStorage.getItem("ruh-cart");
-    return cached ? JSON.parse(cached) : [];
+    const parsed = safeJsonParse<CartItem[]>(safeStorage.getItem("ruh-cart"), []);
+    return Array.isArray(parsed) ? parsed : [];
   });
 
   // Custom reviews list state allowing real-time submissions
@@ -938,7 +1022,7 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
   useEffect(() => { heroVideoUrlRef.current = heroVideoUrl; }, [heroVideoUrl]);
 
   const handleFirestoreError = (label: string, err: any) => {
-    if (err?.code === 'permission-denied' || err?.message?.includes('permission')) {
+    if (isAdminLoggedInRef.current && (err?.code === 'permission-denied' || err?.message?.includes('permission'))) {
       setFirestorePermissionError(true);
     }
     console.warn(`[Firestore] ${label} error (non-fatal):`, err);
@@ -953,18 +1037,24 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     const unsubscribeSite = onSnapshot(doc(db, "settings", "site"), async (snap) => {
       if (snap.exists()) {
         if (writeLockRef.current["site"]) return;
-        const data = snap.data() as SiteSettings;
-        if (data.customLogoUrl && data.customLogoUrl.toLowerCase().includes("raahi")) {
-          delete data.customLogoUrl;
-          try {
-            await setDoc(doc(db, "settings", "site"), data);
-          } catch (e) {}
+        const data = snap.data() as Partial<SiteSettings> | undefined;
+        if (!data || typeof data !== "object") return;
+        const cleaned = { ...data };
+        if (cleaned.customLogoUrl && cleaned.customLogoUrl.toLowerCase().includes("raahi")) {
+          delete cleaned.customLogoUrl;
+          if (isAdminLoggedInRef.current) {
+            try {
+              await ensureAdminAuth();
+              await setDoc(doc(db, "settings", "site"), cleaned, { merge: true });
+            } catch (e) {}
+          }
         }
-        setSiteSettings(data);
+        setSiteSettings(prev => ({ ...prev, ...cleaned }));
       } else {
-        if (initPendingRef.current["site"]) return;
+        if (!isAdminLoggedInRef.current || initPendingRef.current["site"]) return;
         initPendingRef.current["site"] = true;
         try {
+          await ensureAdminAuth();
           const initialSettings = {
             contactPhone: "+91 91167 11413",
             contactEmail: "support@ruhimperium.com",
@@ -1003,7 +1093,7 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
             footerLinkedinUrl: "https://linkedin.com",
             footerTwitterUrl: "https://twitter.com"
           };
-          await setDoc(doc(db, "settings", "site"), initialSettings);
+          await withTimeout(setDoc(doc(db, "settings", "site"), initialSettings));
         } catch (err) {
           console.error("Error setting initial site settings:", err);
           initPendingRef.current["site"] = false;
@@ -1017,39 +1107,20 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
         if (writeLockRef.current["products"]) return;
         const list: Product[] = [];
         snap.forEach((d) => {
-          const p = d.data() as Product;
-          if (!p.variants || p.variants.length === 0) {
-            let variants = [];
-            if (p.size?.includes('12 ml')) {
-              variants = [
-                { size: '12ML Roll On', price: p.price, salePrice: p.salePrice },
-                { size: '6ML Roll On', price: Math.round(p.price * 0.55), salePrice: Math.round(p.salePrice * 0.55) },
-                { size: '3ML Roll On', price: Math.round(p.price * 0.3), salePrice: Math.round(p.salePrice * 0.3) },
-              ];
-            } else if (p.size?.includes('50 ml')) {
-              variants = [
-                { size: '50ML Spray', price: p.price, salePrice: p.salePrice },
-                { size: '10ML Travel Spray', price: Math.round(p.price * 0.25), salePrice: Math.round(p.salePrice * 0.25) },
-              ];
-            } else {
-              variants = [
-                { size: p.size, price: p.price, salePrice: p.salePrice }
-              ];
-            }
-            p.variants = variants;
-          }
-          list.push(p);
+          const normalized = normalizeProduct(d.data(), d.id);
+          if (normalized) list.push(normalized);
         });
-        setProducts(list);
+        if (list.length > 0) setProducts(list);
       } else {
-        if (initPendingRef.current["products"]) return;
+        if (!isAdminLoggedInRef.current || initPendingRef.current["products"]) return;
         initPendingRef.current["products"] = true;
         try {
+          await ensureAdminAuth();
           const batch = writeBatch(db);
           for (const p of PRODUCTS) {
             batch.set(doc(db, "products", p.id), p);
           }
-          await batch.commit();
+          await withTimeout(batch.commit());
         } catch (err) {
           console.error("Error batch-writing products:", err);
           initPendingRef.current["products"] = false;
@@ -1063,18 +1134,22 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
         if (writeLockRef.current["blogs"]) return;
         const list: BlogArticle[] = [];
         snap.forEach((d) => {
-          list.push(d.data() as BlogArticle);
+          const raw = d.data() as BlogArticle | undefined;
+          if (raw && typeof raw === "object") {
+            list.push({ ...raw, id: raw.id || d.id });
+          }
         });
         setBlogArticles(list);
       } else {
-        if (initPendingRef.current["blogs"]) return;
+        if (!isAdminLoggedInRef.current || initPendingRef.current["blogs"]) return;
         initPendingRef.current["blogs"] = true;
         try {
+          await ensureAdminAuth();
           const batch = writeBatch(db);
           for (const b of BLOG_ARTICLES) {
             batch.set(doc(db, "blogArticles", b.id), b);
           }
-          await batch.commit();
+          await withTimeout(batch.commit());
         } catch (err) {
           console.error("Error batch-writing blogs:", err);
           initPendingRef.current["blogs"] = false;
@@ -1088,13 +1163,17 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
         if (writeLockRef.current["coupons"]) return;
         const list: Coupon[] = [];
         snap.forEach((d) => {
-          list.push(d.data() as Coupon);
+          const raw = d.data() as Coupon | undefined;
+          if (raw && typeof raw === "object") {
+            list.push({ ...raw, code: raw.code || d.id });
+          }
         });
         setCoupons(list);
       } else {
-        if (initPendingRef.current["coupons"]) return;
+        if (!isAdminLoggedInRef.current || initPendingRef.current["coupons"]) return;
         initPendingRef.current["coupons"] = true;
         try {
+          await ensureAdminAuth();
           const initialCoupons = [
             { code: "RUH20", discountPercent: 20 },
             { code: "WELCOME10", discountPercent: 10 }
@@ -1103,7 +1182,7 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
           for (const c of initialCoupons) {
             batch.set(doc(db, "coupons", c.code), c);
           }
-          await batch.commit();
+          await withTimeout(batch.commit());
         } catch (err) {
           console.error("Error batch-writing coupons:", err);
           initPendingRef.current["coupons"] = false;
@@ -1120,11 +1199,14 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
           // Never allow order documents or private data in reviews
           if (d.id.startsWith("_app_") || d.id.startsWith("order_")) return;
           const data = d.data();
+          if (!data || typeof data !== "object") return;
           if (d.id.startsWith("prod_") || (data as any)._isProduct) {
-            liveProducts.push(data as Product);
+            const normalized = normalizeProduct(data, d.id.replace(/^prod_/, ""));
+            if (normalized) liveProducts.push(normalized);
             return;
           }
-          list.push(data as Review);
+          const r = data as Review;
+          list.push({ ...r, id: r.id || d.id });
         });
         if (!writeLockRef.current["reviews"]) {
           setReviews(list);
@@ -1139,14 +1221,15 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
           });
         }
       } else {
-        if (initPendingRef.current["reviews"]) return;
+        if (!isAdminLoggedInRef.current || initPendingRef.current["reviews"]) return;
         initPendingRef.current["reviews"] = true;
         try {
+          await ensureAdminAuth();
           const batch = writeBatch(db);
           for (const r of PRE_SEEDED_REVIEWS) {
             batch.set(doc(db, "reviews", r.id), r);
           }
-          await batch.commit();
+          await withTimeout(batch.commit());
         } catch (err) {
           console.error("Error batch-writing reviews:", err);
           initPendingRef.current["reviews"] = false;
@@ -1161,12 +1244,15 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     const unsubscribeFounders = onSnapshot(doc(db, "settings", "founders"), async (snap) => {
       if (snap.exists()) {
         if (writeLockRef.current["founders"]) return;
-        const data = snap.data().list as Founder[];
-        setFounders(data);
+        const data = snap.data()?.list as Founder[] | undefined;
+        if (Array.isArray(data) && data.length > 0) {
+          setFounders(data);
+        }
       } else {
-        if (initPendingRef.current["founders"]) return;
+        if (!isAdminLoggedInRef.current || initPendingRef.current["founders"]) return;
         initPendingRef.current["founders"] = true;
         try {
+          await ensureAdminAuth();
           const initialFounders = [
             {
               id: "vimal",
@@ -1189,9 +1275,8 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
               twitter: "https://twitter.com/adityasingh_ruh"
             }
           ];
-          const cached = safeStorage.getItem("ruh-founders");
-          const startingFounders = cached ? JSON.parse(cached) : initialFounders;
-          await setDoc(doc(db, "settings", "founders"), { list: startingFounders });
+          const startingFounders = safeJsonParse<Founder[]>(safeStorage.getItem("ruh-founders"), initialFounders);
+          await withTimeout(setDoc(doc(db, "settings", "founders"), { list: Array.isArray(startingFounders) && startingFounders.length > 0 ? startingFounders : initialFounders }));
         } catch (err) {
           console.error("Error setting founders:", err);
           initPendingRef.current["founders"] = false;
@@ -1203,23 +1288,25 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     const unsubscribeCollections = onSnapshot(doc(db, "settings", "collections"), async (snap) => {
       if (snap.exists()) {
         if (writeLockRef.current["collections"]) return;
-        const data = snap.data().list as Collection[];
-        const merged = mergeWithDefaultCollections(data);
-        setCollections(merged);
-        collectionsRef.current = merged;
-        safeStorage.setItem("ruh-collections", JSON.stringify(merged));
+        const data = snap.data()?.list as Collection[] | undefined;
+        if (Array.isArray(data) && data.length > 0) {
+          const merged = mergeWithDefaultCollections(data);
+          setCollections(merged);
+          collectionsRef.current = merged;
+          safeStorage.setItem("ruh-collections", JSON.stringify(merged));
+        }
       } else {
-        if (initPendingRef.current["collections"]) return;
+        if (!isAdminLoggedInRef.current || initPendingRef.current["collections"]) return;
         initPendingRef.current["collections"] = true;
         try {
+          await ensureAdminAuth();
           const initialCollections = [
             { id: "extraction", name: "Therapeutic Extractions", tag: "100% Active Botanicals", icon: "🏺" },
             { id: "signature-perfumes", name: "Signature Extraits de Parfum", tag: "High-concentration artisanal blends", icon: "⚜️" },
             { id: "attar", name: "Traditional Attars", tag: "Kannauj copper-aged distillations", icon: "🪔" }
           ];
-          const cached = safeStorage.getItem("ruh-collections");
-          const startingCollections = cached ? JSON.parse(cached) : initialCollections;
-          await withTimeout(setDoc(doc(db, "settings", "collections"), { list: startingCollections }));
+          const startingCollections = safeJsonParse<Collection[]>(safeStorage.getItem("ruh-collections"), initialCollections);
+          await withTimeout(setDoc(doc(db, "settings", "collections"), { list: Array.isArray(startingCollections) && startingCollections.length > 0 ? startingCollections : initialCollections }));
         } catch (err) {
           console.error("Error setting collections:", err);
           initPendingRef.current["collections"] = false;
@@ -1232,12 +1319,15 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
       if (snap.exists()) {
         if (writeLockRef.current["assets"]) return;
         const data = snap.data();
-        if (data.coverPhoto) setCoverPhoto(data.coverPhoto);
-        if (data.heroVideoUrl) setHeroVideoUrl(data.heroVideoUrl);
+        if (data && typeof data === "object") {
+          if (data.coverPhoto) setCoverPhoto(data.coverPhoto);
+          if (data.heroVideoUrl) setHeroVideoUrl(data.heroVideoUrl);
+        }
       } else {
-        if (initPendingRef.current["assets"]) return;
+        if (!isAdminLoggedInRef.current || initPendingRef.current["assets"]) return;
         initPendingRef.current["assets"] = true;
         try {
+          await ensureAdminAuth();
           const cachedCover = safeStorage.getItem("ruh-cover-photo") || "/images/hero_cover_optimized.jpg";
           const cachedVideo = safeStorage.getItem("ruh-hero-video-url") || "https://assets.mixkit.co/videos/preview/mixkit-perfume-bottle-with-a-rose-on-a-surface-41584-large.mp4";
           await withTimeout(setDoc(doc(db, "settings", "assets"), { coverPhoto: cachedCover, heroVideoUrl: cachedVideo }));
@@ -1346,7 +1436,10 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
         if (writeLockRef.current["orders"]) return;
         const list: Order[] = [];
         snap.forEach((d) => {
-          list.push(d.data() as Order);
+          const raw = d.data() as Order | undefined;
+          if (raw && typeof raw === "object") {
+            list.push({ ...raw, id: raw.id || d.id });
+          }
         });
         setOrders(() => {
           const merged: Order[] = list.sort((a: Order, b: Order) => {
@@ -1847,9 +1940,8 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
 
   const handleAddCustomToCart = (customProduct: Product) => {
     // Automatically archive in user's bespoke cabinet if logged in
-    if (currentUser) {
-      const cachedBlends = safeStorage.getItem(`ruh-blends-${currentUser.email}`);
-      const list = cachedBlends ? JSON.parse(cachedBlends) : [];
+    if (currentUser?.email) {
+      const list = safeJsonParse<any[]>(safeStorage.getItem(`ruh-blends-${currentUser.email}`), []);
       
       const parseNumber = (text: string) => {
         const match = text ? text.match(/\d+/) : null;
@@ -1912,8 +2004,7 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     }
 
     const key = `ruh-wishlist-${currentUser.email}`;
-    const cached = safeStorage.getItem(key);
-    let ids: string[] = cached ? JSON.parse(cached) : [];
+    let ids: string[] = safeJsonParse<string[]>(safeStorage.getItem(key), []);
 
     let msg = "";
     if (ids.includes(productId)) {
@@ -1932,10 +2023,8 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
 
   const isProductWishlisted = (productId: string) => {
     if (!currentUser) return false;
-    const cached = safeStorage.getItem(`ruh-wishlist-${currentUser.email}`);
-    if (!cached) return false;
-    const ids: string[] = JSON.parse(cached);
-    return ids.includes(productId);
+    const ids = safeJsonParse<string[]>(safeStorage.getItem(`ruh-wishlist-${currentUser.email}`), []);
+    return Array.isArray(ids) && ids.includes(productId);
   };
 
   const handleAddReview = (newRev: Omit<Review, "id" | "date" | "verified">) => {
@@ -2520,98 +2609,106 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
             {(() => {
               // Internal logic to filter products
               const filteredList = products.filter((p) => {
-                const catLower = selectedCategory.toLowerCase();
+                if (!p || typeof p !== "object") return false;
+                const pId = p.id || "";
+                const pName = (p.name || "").toLowerCase();
+                const pCategory = (p.category || "").toLowerCase();
+                const pDescription = (p.description || "").toLowerCase();
+                const pTagline = (p.tagline || "").toLowerCase();
+                const pIngredients = Array.isArray(p.ingredients) ? p.ingredients : [];
+                const catLower = (selectedCategory || "").toLowerCase();
+                const searchLower = (searchQuery || "").toLowerCase();
                 const allNotes = [
-                  ...(p.notes?.top || []),
-                  ...(p.notes?.heart || []),
-                  ...(p.notes?.base || [])
-                ].map(n => n.toLowerCase());
+                  ...(Array.isArray(p.notes?.top) ? p.notes.top : []),
+                  ...(Array.isArray(p.notes?.heart) ? p.notes.heart : []),
+                  ...(Array.isArray(p.notes?.base) ? p.notes.base : [])
+                ].map(n => (typeof n === "string" ? n.toLowerCase() : ""));
 
                 const matchesCategory = selectedCategory === "All" || 
-                  p.category.toLowerCase() === catLower ||
+                  pCategory === catLower ||
                   (selectedCategory === "Floral" && (
-                    p.category.toLowerCase().includes("floral") ||
-                    p.description.toLowerCase().includes("floral") ||
-                    p.description.toLowerCase().includes("rose") ||
-                    p.description.toLowerCase().includes("jasmine") ||
-                    p.description.toLowerCase().includes("mogra") ||
-                    p.ingredients.some(i => /floral|rose|jasmine|mogra|tiare|gardenia|flower|petal|gulab/i.test(i)) ||
+                    pCategory.includes("floral") ||
+                    pDescription.includes("floral") ||
+                    pDescription.includes("rose") ||
+                    pDescription.includes("jasmine") ||
+                    pDescription.includes("mogra") ||
+                    pIngredients.some(i => /floral|rose|jasmine|mogra|tiare|gardenia|flower|petal|gulab/i.test(i)) ||
                     allNotes.some(n => /floral|rose|jasmine|mogra|tiare|gardenia|flower|petal|gulab/i.test(n)) ||
-                    /rose|gulab|mogra|aarzoo|zara/i.test(p.name)
+                    /rose|gulab|mogra|aarzoo|zara/i.test(p.name || "")
                   )) ||
                   (selectedCategory === "Woody" && (
-                    p.category.toLowerCase().includes("wood") ||
-                    p.description.toLowerCase().includes("wood") ||
-                    p.description.toLowerCase().includes("sandalwood") ||
-                    p.description.toLowerCase().includes("cedar") ||
-                    p.ingredients.some(i => /wood|sandalwood|cedar|oud|agarwood|patchouli|vetiver|khus/i.test(i)) ||
+                    pCategory.includes("wood") ||
+                    pDescription.includes("wood") ||
+                    pDescription.includes("sandalwood") ||
+                    pDescription.includes("cedar") ||
+                    pIngredients.some(i => /wood|sandalwood|cedar|oud|agarwood|patchouli|vetiver|khus/i.test(i)) ||
                     allNotes.some(n => /wood|sandalwood|cedar|oud|agarwood|patchouli|vetiver|khus/i.test(n)) ||
-                    /sandal|wood|oud|musafir/i.test(p.name)
+                    /sandal|wood|oud|musafir/i.test(p.name || "")
                   )) ||
                   (selectedCategory === "Fresh" && (
-                    p.description.toLowerCase().includes("fresh") ||
-                    p.description.toLowerCase().includes("citrus") ||
-                    p.description.toLowerCase().includes("bergamot") ||
-                    p.description.toLowerCase().includes("ocean") ||
-                    p.ingredients.some(i => /fresh|citrus|bergamot|salt|marine|mandarin|neroli|water/i.test(i)) ||
+                    pDescription.includes("fresh") ||
+                    pDescription.includes("citrus") ||
+                    pDescription.includes("bergamot") ||
+                    pDescription.includes("ocean") ||
+                    pIngredients.some(i => /fresh|citrus|bergamot|salt|marine|mandarin|neroli|water/i.test(i)) ||
                     allNotes.some(n => /fresh|citrus|bergamot|salt|marine|mandarin|neroli|water/i.test(n)) ||
-                    /safar|zara|forest/i.test(p.name)
+                    /safar|zara|forest/i.test(p.name || "")
                   )) ||
                   (selectedCategory === "Musky" && (
-                    p.description.toLowerCase().includes("musk") ||
-                    p.ingredients.some(i => /musk|ambergris|velvet/i.test(i)) ||
+                    pDescription.includes("musk") ||
+                    pIngredients.some(i => /musk|ambergris|velvet/i.test(i)) ||
                     allNotes.some(n => /musk|ambergris|velvet/i.test(n)) ||
-                    /musk|aarzoo/i.test(p.name)
+                    /musk|aarzoo/i.test(p.name || "")
                   )) ||
                   (selectedCategory === "Gourmand" && (
-                    p.description.toLowerCase().includes("vanilla") || 
-                    p.description.toLowerCase().includes("chocolate") || 
-                    p.description.toLowerCase().includes("spic") || 
-                    p.description.toLowerCase().includes("sweet") || 
-                    p.description.toLowerCase().includes("caramel") ||
-                    p.description.toLowerCase().includes("honey") ||
-                    p.ingredients.some(i => /spice|vanilla|honey|caramel|sweet|tonka/i.test(i)) ||
+                    pDescription.includes("vanilla") || 
+                    pDescription.includes("chocolate") || 
+                    pDescription.includes("spic") || 
+                    pDescription.includes("sweet") || 
+                    pDescription.includes("caramel") ||
+                    pDescription.includes("honey") ||
+                    pIngredients.some(i => /spice|vanilla|honey|caramel|sweet|tonka/i.test(i)) ||
                     allNotes.some(n => /spice|vanilla|honey|caramel|sweet|tonka/i.test(n)) ||
-                    /safar|musafir/i.test(p.name)
+                    /safar|musafir/i.test(p.name || "")
                   )) ||
                   (selectedCategory === "Oriental" && (
-                    p.description.toLowerCase().includes("oud") || 
-                    p.description.toLowerCase().includes("sandalwood") || 
-                    p.description.toLowerCase().includes("amber") || 
-                    p.description.toLowerCase().includes("woody") ||
-                    p.description.toLowerCase().includes("saffron") ||
-                    p.ingredients.some(i => /oud|sandalwood|amber|saffron|kesar|spic/i.test(i)) ||
+                    pDescription.includes("oud") || 
+                    pDescription.includes("sandalwood") || 
+                    pDescription.includes("amber") || 
+                    pDescription.includes("woody") ||
+                    pDescription.includes("saffron") ||
+                    pIngredients.some(i => /oud|sandalwood|amber|saffron|kesar|spic/i.test(i)) ||
                     allNotes.some(n => /oud|sandalwood|amber|saffron|kesar|spic/i.test(n)) ||
-                    /oud|saffron|kesar|raat/i.test(p.name)
+                    /oud|saffron|kesar|raat/i.test(p.name || "")
                   )) ||
                   (selectedCategory === "Wellness" && (
-                    p.category.toLowerCase().includes("attar") || 
-                    p.description.toLowerCase().includes("botanical") || 
-                    p.description.toLowerCase().includes("sooth") || 
-                    p.description.toLowerCase().includes("relax") ||
-                    p.ingredients.some(i => /rose|sandalwood|mitti/i.test(i))
+                    pCategory.includes("attar") || 
+                    pDescription.includes("botanical") || 
+                    pDescription.includes("sooth") || 
+                    pDescription.includes("relax") ||
+                    pIngredients.some(i => /rose|sandalwood|mitti/i.test(i))
                   )) ||
                   (selectedCategory === "Sandalwood" && (
-                    p.name.toLowerCase().includes("sandal") ||
-                    p.description.toLowerCase().includes("sandal") ||
-                    p.ingredients.some(i => i.toLowerCase().includes("sandal")) ||
-                    allNotes.some(n => n.toLowerCase().includes("sandal"))
+                    pName.includes("sandal") ||
+                    pDescription.includes("sandal") ||
+                    pIngredients.some(i => (i || "").toLowerCase().includes("sandal")) ||
+                    allNotes.some(n => n.includes("sandal"))
                   )) ||
                   // Generic fallback: check if product name, description, ingredients, or notes contain the category name
-                  p.name.toLowerCase().includes(catLower) ||
-                  p.tagline.toLowerCase().includes(catLower) ||
-                  p.description.toLowerCase().includes(catLower) ||
-                  p.ingredients.some(i => i.toLowerCase().includes(catLower)) ||
-                  allNotes.some(n => n.toLowerCase().includes(catLower));
+                  pName.includes(catLower) ||
+                  pTagline.includes(catLower) ||
+                  pDescription.includes(catLower) ||
+                  pIngredients.some(i => (i || "").toLowerCase().includes(catLower)) ||
+                  allNotes.some(n => n.includes(catLower));
 
                 const matchesKeyword = searchQuery === "" || 
-                  p.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                  p.tagline.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                  p.description.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                  p.ingredients.some((ing) => ing.toLowerCase().includes(searchQuery.toLowerCase())) ||
-                  allNotes.some((n) => n.toLowerCase().includes(searchQuery.toLowerCase()));
+                  pName.includes(searchLower) ||
+                  pTagline.includes(searchLower) ||
+                  pDescription.includes(searchLower) ||
+                  pIngredients.some((ing) => (ing || "").toLowerCase().includes(searchLower)) ||
+                  allNotes.some((n) => n.includes(searchLower));
 
-                return matchesCategory && matchesKeyword;
+                return Boolean(pId) && matchesCategory && matchesKeyword;
               });
 
               if (filteredList.length === 0) {
@@ -2636,10 +2733,10 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
 
               // Card renderer matching Raahi Parfums / Dawn Theme
               const renderProductCard = (prod: Product) => {
-                const totalItemReviews = reviews.filter((r) => r.productId === prod.id);
+                const totalItemReviews = reviews.filter((r) => r?.productId === prod.id);
                 const overallRating = totalItemReviews.length > 0 
-                  ? parseFloat((totalItemReviews.reduce((s, r) => s + r.rating, 0) / totalItemReviews.length).toFixed(1))
-                  : prod.rating;
+                  ? parseFloat((totalItemReviews.reduce((s, r) => s + (Number(r.rating) || 0), 0) / totalItemReviews.length).toFixed(1))
+                  : (Number(prod.rating) || 5);
 
                 const hoverImage = prod.galleryImages?.find(img => img && img.trim() !== "");
 
@@ -2707,18 +2804,18 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
                             ))}
                           </div>
                           <span className="text-[11px] text-stone-600 font-sans">
-                            {overallRating.toFixed(2)} / 5.0 <span className="text-stone-500">({totalItemReviews.length || 142})</span>
+                            {Number(overallRating || 5).toFixed(2)} / 5.0 <span className="text-stone-500">({totalItemReviews.length || 142})</span>
                           </span>
                         </div>
 
                         {/* Price */}
                         <div className="flex items-baseline gap-2 pt-1">
                           <span className="text-sm sm:text-base font-semibold text-stone-950 font-sans">
-                            ₹ {prod.salePrice ? prod.salePrice.toLocaleString('en-IN') : prod.price.toLocaleString('en-IN')}.00
+                            ₹ {Number(prod.salePrice || prod.price || 0).toLocaleString('en-IN')}.00
                           </span>
-                          {prod.price > prod.salePrice && (
+                          {(Number(prod.price) || 0) > (Number(prod.salePrice) || 0) && (
                             <span className="text-xs text-stone-500 line-through font-sans">
-                              ₹ {prod.price.toLocaleString('en-IN')}.00
+                              ₹ {Number(prod.price || 0).toLocaleString('en-IN')}.00
                             </span>
                           )}
                         </div>
@@ -2805,33 +2902,41 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
 
               // Curated Collections Shelves (4 Featured Collections verbatim Raahi Parfums)
               const authenticAttars = products.filter(p => 
-                p.category === "Authentic Indian Attars" || 
-                p.id.includes("attar") || 
-                ["mitti-attar", "sandalwood-attar", "mogra-attar", "nargis-attar", "dahn-al-oud-attar", "saffron-attar", "raat-ki-rani"].includes(p.id)
+                p && (
+                  p.category === "Authentic Indian Attars" || 
+                  (p.id || "").includes("attar") || 
+                  ["mitti-attar", "sandalwood-attar", "mogra-attar", "nargis-attar", "dahn-al-oud-attar", "saffron-attar", "raat-ki-rani"].includes(p.id || "")
+                )
               ).slice(0, 4);
 
               const artisanalFragrances = products.filter(p => 
-                p.category === "Next Gen fragrances" || 
-                p.category === "Indian Artisanal fragrances" || 
-                ["sandy-hills", "island-bloom", "mogra-madness", "sidr-wood"].includes(p.id)
+                p && (
+                  p.category === "Next Gen fragrances" || 
+                  p.category === "Indian Artisanal fragrances" || 
+                  ["sandy-hills", "island-bloom", "mogra-madness", "sidr-wood"].includes(p.id || "")
+                )
               ).slice(0, 4);
 
               const bestSellersList = (() => {
                 if (siteSettings?.bestsellerProductIds) {
                   const customIds = siteSettings.bestsellerProductIds.split(",").map(s => s.trim()).filter(Boolean);
-                  const customList = customIds.map(id => products.find(p => p.id === id)).filter(Boolean) as Product[];
+                  const customList = customIds.map(id => products.find(p => p?.id === id)).filter(Boolean) as Product[];
                   if (customList.length > 0) return customList.slice(0, 4);
                 }
                 return products.filter(p => 
-                  p.category === "BEST SELLING" || 
-                  ["ruh-discovery-set", "mitti-attar", "sandalwood-attar", "mogra-attar"].includes(p.id)
+                  p && (
+                    p.category === "BEST SELLING" || 
+                    ["ruh-discovery-set", "mitti-attar", "sandalwood-attar", "mogra-attar"].includes(p.id || "")
+                  )
                 ).slice(0, 4);
               })();
 
               const edpFragrances = products.filter(p => 
-                p.category === "Eau De Parfum" || 
-                p.name.toLowerCase().includes("edp") || 
-                ["champa-muse", "dahn-al-oud-edp", "forest-rush", "gulab-edp"].includes(p.id)
+                p && (
+                  p.category === "Eau De Parfum" || 
+                  (p.name || "").toLowerCase().includes("edp") || 
+                  ["champa-muse", "dahn-al-oud-edp", "forest-rush", "gulab-edp"].includes(p.id || "")
+                )
               ).slice(0, 4);
 
               const SHELF_TABS = [

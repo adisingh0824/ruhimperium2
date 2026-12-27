@@ -172,13 +172,15 @@ export default function ProductDetailsModal({
                 <ThreeBottleCanvas 
                   productName={product.name}
                   bottleSize={selectedSize}
-                  initialColor={
-                    product.name.toLowerCase().includes('khus') || product.name.toLowerCase().includes('vetiver') ? '#2E5A36' :
-                    product.name.toLowerCase().includes('rose') || product.name.toLowerCase().includes('gulab') ? '#A83248' :
-                    product.name.toLowerCase().includes('oud') ? '#633B18' :
-                    product.name.toLowerCase().includes('sandal') || product.name.toLowerCase().includes('chandan') ? '#C79D6B' :
-                    product.name.toLowerCase().includes('mitti') ? '#7C6048' : '#D49438'
-                  }
+                  initialColor={(() => {
+                    const lowerName = (product.name || '').toLowerCase();
+                    if (lowerName.includes('khus') || lowerName.includes('vetiver')) return '#2E5A36';
+                    if (lowerName.includes('rose') || lowerName.includes('gulab')) return '#A83248';
+                    if (lowerName.includes('oud')) return '#633B18';
+                    if (lowerName.includes('sandal') || lowerName.includes('chandan')) return '#C79D6B';
+                    if (lowerName.includes('mitti')) return '#7C6048';
+                    return '#D49438';
+                  })()}
                   autoRotate={true}
                   className="h-full w-full"
                 />

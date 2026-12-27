@@ -247,37 +247,52 @@ export default function AdminHub({
     return [masterAdmin, masterAdminCom];
   });
 
-  const syncAdminsRef = useRef(false);
+  const syncAdminsRef = useRef(true);
 
   // Load admins from Firestore on mount
   useEffect(() => {
-    const unsubscribe = onSnapshot(doc(db, "settings", "admins"), (snap) => {
-      if (snap.exists()) {
-        const data = snap.data();
-        if (data && Array.isArray(data.list) && data.list.length > 0) {
-          syncAdminsRef.current = true;
-          setAdminUsers(data.list);
-          setTimeout(() => { syncAdminsRef.current = false; }, 200);
+    const unsubscribe = onSnapshot(
+      doc(db, "settings", "admins"),
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data();
+          if (data && Array.isArray(data.list) && data.list.length > 0) {
+            syncAdminsRef.current = true;
+            setAdminUsers(data.list);
+            setTimeout(() => { syncAdminsRef.current = false; }, 200);
+          }
         }
+      },
+      (err) => {
+        console.warn("[AdminHub] settings/admins listener error:", err?.message || err);
       }
-    });
-    return () => unsubscribe();
+    );
+    const readyTimer = setTimeout(() => { syncAdminsRef.current = false; }, 300);
+    return () => {
+      clearTimeout(readyTimer);
+      unsubscribe();
+    };
   }, []);
 
-  // Sync to safeStorage & Firestore on changes
+  // Sync to safeStorage & Firestore on changes (only write to Firestore when authenticated as admin)
   useEffect(() => {
     safeStorage.setItem("ruh-admin-users", JSON.stringify(adminUsers));
     
-    if (adminUsers.length > 0) {
+    if (adminUsers.length > 0 && isAdminLoggedIn) {
       if (syncAdminsRef.current) return;
       syncAdminsRef.current = true;
-      withTimeout(setDoc(doc(db, "settings", "admins"), { list: adminUsers }))
-        .catch(err => console.error("Error saving admins to Firestore: ", err))
-        .finally(() => {
+      (async () => {
+        try {
+          await ensureAdminAuth();
+          await withTimeout(setDoc(doc(db, "settings", "admins"), { list: adminUsers }));
+        } catch (err) {
+          console.error("Error saving admins to Firestore: ", err);
+        } finally {
           setTimeout(() => { syncAdminsRef.current = false; }, 200);
-        });
+        }
+      })();
     }
-  }, [adminUsers]);
+  }, [adminUsers, isAdminLoggedIn]);
 
   // Product deletion state
   const [productToDelete, setProductToDelete] = useState<string | null>(null);
@@ -1089,16 +1104,22 @@ service cloud.firestore {
       allow read: if true;
       allow write: if isAdmin();
     }
+    match /faqs/{doc} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
     match /orders/{orderId} {
       allow create: if true;
-      allow read, update, delete: if isAdmin();
+      allow get: if true;
+      allow list, update, delete: if isAdmin();
     }
     match /reviews/{reviewId} {
-      allow read, create: if true;
+      allow read, create: if !reviewId.matches('^order_.*');
       allow update, delete: if isAdmin();
     }
     match /users/{userId} {
-      allow read, write: if true;
+      allow get, create, update: if true;
+      allow list, delete: if isAdmin();
     }
   }
 }`;
@@ -5026,16 +5047,6 @@ service cloud.firestore {
                                   if (confirm(`Remove collection "${col.name}"? Products under this collection will need to be re-associated.`)) {
                                     const updated = collections.filter(c => c.id !== col.id);
                                     setCollections(updated);
-                                    (async () => {
-                                      try {
-                                        await withTimeout(setDoc(doc(db, "settings", "collections"), { list: updated }));
-                                        console.log("[AdminHub] Collection deletion persisted");
-                                      } catch (err) {
-                                        console.error("Error persisting collection deletion:", err);
-                                        setCollections(prev => [...prev, col]);
-                                        alert("Failed to delete collection on server. Please try again.");
-                                      }
-                                    })();
                                   }
                                 }}
                                 className="p-2 text-sand-300 hover:text-red-500 rounded bg-sand-50 hover:bg-red-50 transition-colors cursor-pointer"

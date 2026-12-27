@@ -26,6 +26,10 @@ service cloud.firestore {
       allow read: if true;
       allow write: if isAdmin();
     }
+    match /faqs/{doc} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
 
     // 2. ORDERS: Visitors can CREATE orders at checkout.
     // Individual order GET allowed for order tracking by customer with valid order ID.

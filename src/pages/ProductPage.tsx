@@ -61,38 +61,46 @@ export default function ProductPage({ onAddToCart, setIsCartOpen, reviews, onAdd
     if (!id) return;
     
     // Listen to real-time product updates
-    const unsub = onSnapshot(doc(db, 'products', id), (docSnap) => {
-      if (docSnap.exists()) {
-        const p = docSnap.data() as Product;
-        // Map variants if missing to prevent errors
-        if (!p.variants || p.variants.length === 0) {
-          let variants = [];
-          if (p.size?.includes('12 ml')) {
-            variants = [
-              { size: '12ML Roll On', price: p.price, salePrice: p.salePrice },
-              { size: '6ML Roll On', price: Math.round(p.price * 0.55), salePrice: Math.round(p.salePrice * 0.55) },
-              { size: '3ML Roll On', price: Math.round(p.price * 0.3), salePrice: Math.round(p.salePrice * 0.3) },
-            ];
-          } else if (p.size?.includes('50 ml')) {
-            variants = [
-              { size: '50ML Spray', price: p.price, salePrice: p.salePrice },
-              { size: '10ML Travel Spray', price: Math.round(p.price * 0.25), salePrice: Math.round(p.salePrice * 0.25) },
-            ];
-          } else {
-            variants = [
-              { size: p.size, price: p.price, salePrice: p.salePrice }
-            ];
+    const unsub = onSnapshot(
+      doc(db, 'products', id),
+      (docSnap) => {
+        if (docSnap.exists()) {
+          const raw = docSnap.data() as Product;
+          const p: Product = { ...raw, id: raw.id || docSnap.id };
+          // Map variants if missing to prevent errors
+          if (!Array.isArray(p.variants) || p.variants.length === 0) {
+            let variants = [];
+            if (p.size?.includes('12 ml')) {
+              variants = [
+                { size: '12ML Roll On', price: p.price, salePrice: p.salePrice },
+                { size: '6ML Roll On', price: Math.round(p.price * 0.55), salePrice: Math.round(p.salePrice * 0.55) },
+                { size: '3ML Roll On', price: Math.round(p.price * 0.3), salePrice: Math.round(p.salePrice * 0.3) },
+              ];
+            } else if (p.size?.includes('50 ml')) {
+              variants = [
+                { size: '50ML Spray', price: p.price, salePrice: p.salePrice },
+                { size: '10ML Travel Spray', price: Math.round(p.price * 0.25), salePrice: Math.round(p.salePrice * 0.25) },
+              ];
+            } else {
+              variants = [
+                { size: p.size || 'Standard', price: p.price, salePrice: p.salePrice }
+              ];
+            }
+            p.variants = variants;
           }
-          p.variants = variants;
+          setProduct(p);
+          setSelectedSize(prev => {
+            if (prev && p.variants.some(v => v.size === prev)) return prev;
+            return p.variants?.[0]?.size || p.size || '';
+          });
         }
-        setProduct(p);
-        setSelectedSize(prev => {
-          if (prev && p.variants.some(v => v.size === prev)) return prev;
-          return p.variants?.[0]?.size || p.size;
-        });
+        setLoading(false);
+      },
+      (err) => {
+        console.warn('[ProductPage] Firestore product listener error:', err);
+        setLoading(false);
       }
-      setLoading(false);
-    });
+    );
 
     return () => unsub();
   }, [id]);
@@ -397,13 +405,15 @@ export default function ProductPage({ onAddToCart, setIsCartOpen, reviews, onAdd
                   <ThreeBottleCanvas 
                     productName={product.name}
                     bottleSize={selectedSize || product.size}
-                    initialColor={
-                      product.name.toLowerCase().includes('khus') || product.name.toLowerCase().includes('vetiver') ? '#2E5A36' :
-                      product.name.toLowerCase().includes('rose') || product.name.toLowerCase().includes('gulab') ? '#A83248' :
-                      product.name.toLowerCase().includes('oud') ? '#633B18' :
-                      product.name.toLowerCase().includes('sandal') || product.name.toLowerCase().includes('chandan') ? '#C79D6B' :
-                      product.name.toLowerCase().includes('mitti') ? '#7C6048' : '#D49438'
-                    }
+                    initialColor={(() => {
+                      const lowerName = (product.name || '').toLowerCase();
+                      if (lowerName.includes('khus') || lowerName.includes('vetiver')) return '#2E5A36';
+                      if (lowerName.includes('rose') || lowerName.includes('gulab')) return '#A83248';
+                      if (lowerName.includes('oud')) return '#633B18';
+                      if (lowerName.includes('sandal') || lowerName.includes('chandan')) return '#C79D6B';
+                      if (lowerName.includes('mitti')) return '#7C6048';
+                      return '#D49438';
+                    })()}
                     autoRotate={true}
                     className="h-full w-full"
                   />

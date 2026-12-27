@@ -5,7 +5,7 @@
 import { initializeApp } from "firebase/app";
 import { getFirestore } from "firebase/firestore";
 import { getStorage } from "firebase/storage";
-import { getAnalytics } from "firebase/analytics";
+import { getAnalytics, type Analytics } from "firebase/analytics";
 import { getAuth, signInWithEmailAndPassword } from "firebase/auth";
 
 // -----------------------------------------------------------------------------
@@ -28,7 +28,16 @@ const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app);
 export const storage = getStorage(app);
 export const auth = getAuth(app);
-export const analytics = getAnalytics(app);
+
+let analyticsInstance: Analytics | null = null;
+try {
+  if (typeof window !== "undefined") {
+    analyticsInstance = getAnalytics(app);
+  }
+} catch (err) {
+  console.warn("[Firebase] Analytics initialization skipped:", err);
+}
+export const analytics = analyticsInstance;
 
 /**
  * Ensures an active Firebase Auth session matching the admin security rules.

@@ -32,16 +32,24 @@ export const syncCollection = <T>(
   setState: Dispatch<SetStateAction<T[]>>,
   fallbackData: T[]
 ) => {
-  const unsub = onSnapshot(doc(db, "settings", path), (snap) => {
-    if (snap.exists()) {
-      const data = snap.data() as { list: T[] };
-      setState(data.list ?? []);
-    } else {
-      // Initialise the document with the fallback array
-      withTimeout(setDoc(doc(db, "settings", path), { list: fallbackData }));
-      setState(fallbackData);
+  const unsub = onSnapshot(
+    doc(db, "settings", path),
+    (snap) => {
+      if (snap.exists()) {
+        const data = snap.data() as { list?: T[] } | undefined;
+        setState(Array.isArray(data?.list) ? data.list : fallbackData);
+      } else {
+        // Initialise the document with the fallback array (best-effort)
+        withTimeout(setDoc(doc(db, "settings", path), { list: fallbackData })).catch((err) => {
+          console.warn(`[adminSync] Unable to seed settings/${path}:`, err?.message || err);
+        });
+        setState(fallbackData);
+      }
+    },
+    (err) => {
+      console.warn(`[adminSync] Listener error on settings/${path}:`, err?.message || err);
     }
-  });
+  );
   return unsub;
 };
 
