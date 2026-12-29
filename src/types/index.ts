@@ -86,6 +86,8 @@ export interface Order {
   shippingFee?: number;
   discountAmount?: number;
   couponCode?: string;
+  giftNote?: string;
+  complimentaryTester?: string;
 }
 
 export interface OrderNotificationPayload extends Order {}

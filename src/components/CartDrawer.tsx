@@ -67,6 +67,8 @@ export default function CartDrawer({
   const [pendingOrderPayload, setPendingOrderPayload] = useState<Order | null>(null);
   const [showInvoice, setShowInvoice] = useState(false);
   const [placedOrder, setPlacedOrder] = useState<Order | null>(null);
+  const [giftNote, setGiftNote] = useState("");
+  const [complimentaryTester, setComplimentaryTester] = useState("Perfumer's Choice (2ml)");
 
   useEffect(() => {
     if (currentUser && checkoutStep === "form") {
@@ -351,7 +353,9 @@ export default function CartDrawer({
       subtotal: cartSubtotal,
       shippingFee: shippingFee,
       discountAmount: discountAmount,
-      couponCode: activeDiscount?.code || ""
+      couponCode: activeDiscount?.code || "",
+      giftNote: giftNote.trim() || undefined,
+      complimentaryTester: complimentaryTester || undefined
     };
 
     if (siteSettings?.checkoutPolicyEnabled && !policyAccepted) {
@@ -376,6 +380,7 @@ export default function CartDrawer({
     setPolicyAccepted(false);
     setShowPolicyModal(false);
     setPendingOrderPayload(null);
+    setGiftNote("");
     onClose();
   };
 
@@ -560,6 +565,35 @@ export default function CartDrawer({
                         {couponError}
                       </p>
                     )}
+                    {coupons.length > 0 && (
+                      <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                        <span className="text-[9px] uppercase tracking-wider text-sand-400 font-semibold mr-0.5">Available:</span>
+                        {coupons.slice(0, 4).map((cp) => (
+                          <button
+                            key={cp.code}
+                            type="button"
+                            onClick={() => {
+                              setCouponCode(cp.code);
+                              if (cp.scope === "category") {
+                                const hasQualifyingItem = cart.some(item => {
+                                  const lp = products.find(p => p.id === item.product.id) || item.product;
+                                  return lp.category === cp.categoryScope;
+                                });
+                                if (!hasQualifyingItem) {
+                                  setCouponError(`Only valid for "${cp.categoryScope}" items.`);
+                                  return;
+                                }
+                              }
+                              setActiveDiscount({ code: cp.code, percent: cp.discountPercent || 0 });
+                              setCouponError("");
+                            }}
+                            className="px-2 py-0.5 rounded-full bg-sand-50 hover:bg-amber-50 border border-dashed border-[#D4BC96] text-[9.5px] font-mono font-bold text-stone-700 cursor-pointer transition-colors"
+                          >
+                            {cp.code} · {cp.discountPercent}% OFF
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </form>
                 ) : (
                   <div className="bg-gold-50 border border-gold-200 rounded p-2.5 mb-4 flex justify-between items-center text-[10.5px] text-gold-900">
@@ -699,6 +733,38 @@ export default function CartDrawer({
                   onChange={(e) => setPincode(e.target.value.replace(/\D/g, ''))}
                   className="w-full bg-white border border-sand-200 rounded px-3 py-2 text-xs focus:ring-1 focus:ring-[#D4BC96] focus:outline-none"
                 />
+              </div>
+
+              <div className="bg-[#FAF8F5] border border-sand-200 rounded-xl p-3.5 space-y-3">
+                <div>
+                  <label className="text-[9.5px] uppercase tracking-widest text-sand-600 font-semibold block mb-1">
+                    Complimentary 2ml Tester Vial
+                  </label>
+                  <select
+                    value={complimentaryTester}
+                    onChange={(e) => setComplimentaryTester(e.target.value)}
+                    className="w-full bg-white border border-sand-200 rounded px-3 py-2 text-xs text-stone-800 focus:ring-1 focus:ring-[#D4BC96] focus:outline-none"
+                  >
+                    <option value="Perfumer's Choice (2ml)">Perfumer&apos;s Choice (2ml)</option>
+                    <option value="Mitti Attar (2ml)">Mitti Attar (2ml)</option>
+                    <option value="Sandalwood Attar (2ml)">Sandalwood Attar (2ml)</option>
+                    <option value="Gulab EDP (2ml)">Gulab EDP (2ml)</option>
+                    <option value="Safar EDP (2ml)">Safar EDP (2ml)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="text-[9.5px] uppercase tracking-widest text-sand-600 font-semibold block mb-1">
+                    Handwritten Gift Note (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={140}
+                    placeholder="Add a personal message for the gift card..."
+                    value={giftNote}
+                    onChange={(e) => setGiftNote(e.target.value)}
+                    className="w-full bg-white border border-sand-200 rounded px-3 py-2 text-xs text-stone-800 focus:ring-1 focus:ring-[#D4BC96] focus:outline-none"
+                  />
+                </div>
               </div>
 
               {/* Payment methods choices */}

@@ -136,6 +136,8 @@ export default function AdminHub({
   const [billOrder, setBillOrder] = useState<Order | null>(null);
   const [orderSearchQuery, setOrderSearchQuery] = useState("");
   const [orderStatusFilter, setOrderStatusFilter] = useState("all");
+  const [adminProductSearch, setAdminProductSearch] = useState("");
+  const [adminProductCategory, setAdminProductCategory] = useState("all");
   const [copiedOrderId, setCopiedOrderId] = useState<string | null>(null);
   const [copiedTrackingId, setCopiedTrackingId] = useState<string | null>(null);
 
@@ -1279,7 +1281,7 @@ service cloud.firestore {
                   {isEditingProduct === null ? (
                     <div>
                       {/* Products overview & launcher */}
-                      <div className="flex justify-between items-center mb-6">
+                      <div className="flex flex-col sm:flex-row justify-between sm:items-center gap-3 mb-4">
                         <div>
                           <h3 className="text-xl font-light font-serif tracking-wide text-sand-900">
                             Bespoke Fragrance Database
@@ -1291,16 +1293,62 @@ service cloud.firestore {
                         <button
                           type="button"
                           onClick={() => openProductForm("new")}
-                          className="px-4 py-2 bg-[#D4BC96] hover:bg-[#2D2926] text-white text-[10px] uppercase font-mono tracking-widest rounded-lg flex items-center gap-1.5 transition-colors cursor-pointer"
+                          className="px-4 py-2 bg-[#D4BC96] hover:bg-[#2D2926] text-white text-[10px] uppercase font-mono tracking-widest rounded-lg flex items-center gap-1.5 transition-colors cursor-pointer self-start sm:self-auto"
                         >
                           <Plus className="w-4 h-4" />
                           <span>Add Perfume</span>
                         </button>
                       </div>
 
+                      {/* Admin Quick Search & Category Filter */}
+                      <div className="flex flex-col sm:flex-row gap-2.5 mb-5">
+                        <div className="relative flex-1">
+                          <Search className="w-3.5 h-3.5 text-sand-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            placeholder="Search products by name, ID, category, or origin..."
+                            value={adminProductSearch}
+                            onChange={(e) => setAdminProductSearch(e.target.value)}
+                            className="w-full pl-9 pr-8 py-2 bg-sand-50 border border-sand-200 rounded-xl text-xs text-sand-800 placeholder-sand-400 focus:outline-none focus:ring-1 focus:ring-[#D4BC96] focus:bg-white"
+                          />
+                          {adminProductSearch && (
+                            <button
+                              type="button"
+                              onClick={() => setAdminProductSearch("")}
+                              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-sand-400 hover:text-sand-700 cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                        <select
+                          aria-label="Filter products by category"
+                          value={adminProductCategory}
+                          onChange={(e) => setAdminProductCategory(e.target.value)}
+                          className="px-3 py-2 bg-sand-50 border border-sand-200 rounded-xl text-xs text-sand-700 focus:outline-none focus:ring-1 focus:ring-[#D4BC96]"
+                        >
+                          <option value="all">All Categories ({products.length})</option>
+                          {Array.from(new Set(products.map(p => p.category).filter(Boolean))).map((cat) => (
+                            <option key={cat} value={cat}>{cat}</option>
+                          ))}
+                        </select>
+                      </div>
+
                       {/* Products Grid */}
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                        {products.map(p => (
+                        {products.filter((p) => {
+                          if (adminProductCategory !== "all" && p.category !== adminProductCategory) return false;
+                          if (adminProductSearch.trim()) {
+                            const q = adminProductSearch.trim().toLowerCase();
+                            return (
+                              (p.name || "").toLowerCase().includes(q) ||
+                              (p.id || "").toLowerCase().includes(q) ||
+                              (p.category || "").toLowerCase().includes(q) ||
+                              (p.destination || "").toLowerCase().includes(q)
+                            );
+                          }
+                          return true;
+                        }).map(p => (
                           <div key={p.id} className="bg-sand-50 rounded-2xl border border-sand-200 p-4.5 flex gap-4 hover:shadow-xs transition-shadow">
                             <div className="w-18 h-22 rounded-xl overflow-hidden bg-sand-100 border border-sand-200 shrink-0">
                               <img src={p.image} alt={p.name} className="w-full h-full object-cover" />
@@ -1894,12 +1942,22 @@ service cloud.firestore {
                     </div>
 
                     {/* Operational Summary Strip */}
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
                       <div className="bg-white p-3.5 rounded-xl border border-sand-200 shadow-2xs flex flex-col justify-between">
                         <span className="text-[10px] uppercase font-mono tracking-wider text-sand-500">Gross Orders</span>
                         <div className="flex items-baseline justify-between mt-1">
                           <span className="text-lg font-bold font-mono text-sand-900">{orders.length}</span>
                           <span className="text-[11px] font-mono text-[#D4BC96] font-semibold">₹{totalRevenue.toLocaleString('en-IN')}</span>
+                        </div>
+                      </div>
+
+                      <div className="bg-white p-3.5 rounded-xl border border-sand-200 shadow-2xs flex flex-col justify-between">
+                        <span className="text-[10px] uppercase font-mono tracking-wider text-sand-500">Avg Order Value</span>
+                        <div className="flex items-baseline justify-between mt-1">
+                          <span className="text-lg font-bold font-mono text-sand-900">
+                            ₹{orders.length > 0 ? Math.round(totalRevenue / orders.length).toLocaleString('en-IN') : 0}
+                          </span>
+                          <span className="text-[10px] font-mono text-sand-400">AOV</span>
                         </div>
                       </div>
 
@@ -2074,6 +2132,16 @@ service cloud.firestore {
                                     <a href={`mailto:${o.email}`} className="text-sand-500 hover:text-sand-800 underline decoration-sand-300">
                                       {o.email}
                                     </a>
+                                    {o.complimentaryTester && (
+                                      <span className="px-2 py-0.5 bg-amber-50 border border-amber-200 text-amber-800 rounded text-[10px] font-mono">
+                                        Tester: {o.complimentaryTester}
+                                      </span>
+                                    )}
+                                    {o.giftNote && (
+                                      <span className="px-2 py-0.5 bg-rose-50 border border-rose-200 text-rose-800 rounded text-[10px] font-sans">
+                                        Gift Note: &ldquo;{o.giftNote}&rdquo;
+                                      </span>
+                                    )}
                                   </div>
                                 </div>
 

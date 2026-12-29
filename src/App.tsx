@@ -29,7 +29,8 @@ import {
   Upload,
   Link2,
   Heart,
-  ArrowUpDown
+  ArrowUpDown,
+  GitCompareArrows
 } from 'lucide-react';
 import { PRODUCTS, BLOG_ARTICLES, PRE_SEEDED_REVIEWS, DEFAULT_FAQS } from './data/mockData';
 import { Product, CartItem, Review, BlogArticle, Order, Coupon, SiteSettings, UserAccount, Collection, Founder, FAQItem, getEmbedVideoUrl, isEmbedIframe, extractYouTubeId } from './types';
@@ -56,11 +57,11 @@ const NotFoundPage = lazy(() => import("./pages/NotFoundPage"));
 const AdminHub = lazy(() => import("./components/AdminHub"));
 const OrderTracker = lazy(() => import("./components/OrderTracker"));
 const UserLoungeModal = lazy(() => import("./components/UserLoungeModal"));
-const ThreeAtmosphere = lazy(() => import("./components/ThreeAtmosphere"));
 const ThreeDistilleryLab = lazy(() => import("./components/ThreeDistilleryLab").then(m => ({ default: m.ThreeDistilleryLab })));
 const ScentFinderQuiz = lazy(() => import("./components/ScentFinderQuiz"));
 const LayeringSalon = lazy(() => import("./components/LayeringSalon"));
 const CustomBlendLab = lazy(() => import("./components/CustomBlendLab"));
+const CompareFragrancesModal = lazy(() => import("./components/CompareFragrancesModal"));
 
 export const DEFAULT_COLLECTIONS: Collection[] = [
   {
@@ -264,6 +265,13 @@ export default function App() {
   const [activeSection, setActiveSection] = useState("hero");
   const [activeShelfTab, setActiveShelfTab] = useState<string>("all");
   const [productSortBy, setProductSortBy] = useState<"featured" | "price-asc" | "price-desc" | "rating">("featured");
+  const [priceFilter, setPriceFilter] = useState<"all" | "under-500" | "500-1200" | "over-1200" | "wishlist">("all");
+  const [compareIds, setCompareIds] = useState<string[]>([]);
+  const [isCompareOpen, setIsCompareOpen] = useState(false);
+  const [recentlyViewedIds, setRecentlyViewedIds] = useState<string[]>(() => {
+    const parsed = safeJsonParse<string[]>(safeStorage.getItem("ruh-recently-viewed"), []);
+    return Array.isArray(parsed) ? parsed : [];
+  });
 
   // Dynamic Products collection
   const [products, setProducts] = useState<Product[]>(() => {
@@ -2152,8 +2160,32 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     }
   }, [location.pathname, location.state, navigate]);
 
+  const trackRecentlyViewed = (productId: string) => {
+    if (!productId) return;
+    setRecentlyViewedIds((prev) => {
+      const next = [productId, ...prev.filter((id) => id !== productId)].slice(0, 6);
+      safeStorage.setItem("ruh-recently-viewed", JSON.stringify(next));
+      return next;
+    });
+  };
+
+  const handleToggleCompare = (product: Product) => {
+    setCompareIds((prev) => {
+      if (prev.includes(product.id)) {
+        return prev.filter((id) => id !== product.id);
+      }
+      if (prev.length >= 3) {
+        showToast("You can compare up to 3 fragrances at once.", "warning");
+        return prev;
+      }
+      showToast(`Added ${product.name} to Fragrance Comparison.`);
+      return [...prev, product.id];
+    });
+  };
+
   // Open review modal for standalone PDP experience
   const handleOpenPDP = (product: Product) => {
+    trackRecentlyViewed(product.id);
     setSelectedProduct(product);
     setIsModalOpen(true);
   };
@@ -2345,11 +2377,6 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
         onOpenLayeringSalon={() => setIsLayeringSalonOpen(true)}
         onOpenCustomBlendLab={() => setIsCustomBlendLabOpen(true)}
       />
-
-      {/* 3D Ambient Scent Atmosphere Particle Engine (Desktop Only, Lazy-Loaded) */}
-      <Suspense fallback={null}>
-        <ThreeAtmosphere />
-      </Suspense>
 
       {/* Main Content Body */}
       <main className="flex-1 relative z-10">
@@ -2816,7 +2843,10 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
                       {/* 1:1 Square Image Container */}
                       <div 
                         className="relative w-full aspect-square bg-[#f8f8f8] rounded-xl overflow-hidden mb-3.5 cursor-pointer"
-                        onClick={() => navigate(`/product/${prod.id}`)}
+                        onClick={() => {
+                          trackRecentlyViewed(prod.id);
+                          navigate(`/product/${prod.id}`);
+                        }}
                       >
                         <img 
                           src={prod.image} 
@@ -2873,6 +2903,22 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
                             className="w-8 h-8 rounded-full bg-white/90 hover:bg-stone-900 border border-stone-200 text-stone-700 hover:text-white flex items-center justify-center backdrop-blur-sm transition-all cursor-pointer shadow-xs"
                           >
                             <Eye className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleToggleCompare(prod);
+                            }}
+                            aria-label={compareIds.includes(prod.id) ? `Remove ${prod.name} from compare` : `Compare ${prod.name}`}
+                            title={compareIds.includes(prod.id) ? "Selected for Comparison" : "Compare Side-by-Side"}
+                            className={`w-8 h-8 rounded-full flex items-center justify-center backdrop-blur-sm border transition-all cursor-pointer shadow-xs ${
+                              compareIds.includes(prod.id)
+                                ? "bg-stone-900 border-stone-900 text-[#D4BC96]"
+                                : "bg-white/90 border-stone-200 text-stone-700 hover:bg-stone-900 hover:text-white"
+                            }`}
+                          >
+                            <GitCompareArrows className="w-3.5 h-3.5" />
                           </button>
                         </div>
                       </div>
@@ -2937,10 +2983,18 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
                 );
               };
 
-              // Apply sort helper for catalog & search views
-              const sortProductsList = (list: Product[]) => {
-                if (productSortBy === "featured") return list;
-                return [...list].sort((a, b) => {
+              // Apply price / wishlist filter + sort helper
+              const applyPriceAndSort = (list: Product[]) => {
+                const priceFiltered = list.filter((p) => {
+                  const val = Number(p.salePrice || p.price || 0);
+                  if (priceFilter === "under-500") return val < 500;
+                  if (priceFilter === "500-1200") return val >= 500 && val <= 1200;
+                  if (priceFilter === "over-1200") return val > 1200;
+                  if (priceFilter === "wishlist") return isProductWishlisted(p.id);
+                  return true;
+                });
+                if (productSortBy === "featured") return priceFiltered;
+                return [...priceFiltered].sort((a, b) => {
                   const priceA = Number(a.salePrice || a.price || 0);
                   const priceB = Number(b.salePrice || b.price || 0);
                   if (productSortBy === "price-asc") return priceA - priceB;
@@ -2949,7 +3003,7 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
                   return 0;
                 });
               };
-              const sortedFilteredList = sortProductsList(filteredList);
+              const sortedFilteredList = applyPriceAndSort(filteredList);
 
               // Live free-shipping progress bar state
               const freeShippingGoal = siteSettings?.freeShippingThreshold || 600;
@@ -2960,17 +3014,22 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
               }, 0);
               const shippingProgressPct = Math.min(100, Math.round((currentCartSubtotal / freeShippingGoal) * 100));
 
-              // If filtering by specific search or category, show filtered grid with back button
-              if (selectedCategory !== "All" || searchQuery !== "") {
+              // If filtering by specific search, category, or price/wishlist filter, show filtered grid with back button
+              if (selectedCategory !== "All" || searchQuery !== "" || priceFilter !== "all") {
                 const collectionName = selectedCategory !== "All" 
                   ? (collections.find(c => c.id === selectedCategory)?.name || selectedCategory)
                   : null;
+                const filterLabel =
+                  priceFilter === "under-500" ? "Under ₹500" :
+                  priceFilter === "500-1200" ? "₹500 – ₹1,200" :
+                  priceFilter === "over-1200" ? "Luxury ₹1,200+" :
+                  priceFilter === "wishlist" ? "Saved Wishlist" : null;
                 return (
                   <div>
                     {/* Collection Header — Back nav + title + sort */}
                     <div
                       id={`collection-grid-header-${selectedCategory}`}
-                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-stone-200 pb-4 mb-8 scroll-mt-24"
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-stone-200 pb-4 mb-6 scroll-mt-24"
                     >
                       <div className="flex items-center gap-3">
                         <button
@@ -2978,6 +3037,7 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
                           onClick={() => {
                             setSelectedCategory("All");
                             setSearchQuery("");
+                            setPriceFilter("all");
                             window.scrollTo({ top: 0, behavior: "smooth" });
                           }}
                           className="flex items-center gap-1.5 text-[10px] uppercase tracking-widest text-stone-500 hover:text-stone-900 font-semibold border border-stone-200 hover:border-stone-900 px-3 py-2 rounded-full transition-all cursor-pointer shrink-0"
@@ -2988,22 +3048,12 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
                           All Collections
                         </button>
                         <span className="text-stone-300 hidden sm:block">|</span>
-                        {collectionName && (
-                          <div>
-                            <h3 className="text-xl sm:text-2xl font-serif text-stone-900 tracking-tight font-bold">
-                              {collectionName}
-                            </h3>
-                            <p className="text-[10px] text-stone-400 font-mono mt-0.5">{sortedFilteredList.length} fragrance{sortedFilteredList.length !== 1 ? "s" : ""}</p>
-                          </div>
-                        )}
-                        {searchQuery && (
-                          <div>
-                            <h3 className="text-xl sm:text-2xl font-serif text-stone-900 tracking-tight font-bold">
-                              Results for "{searchQuery}"
-                            </h3>
-                            <p className="text-[10px] text-stone-400 font-mono mt-0.5">{sortedFilteredList.length} found</p>
-                          </div>
-                        )}
+                        <div>
+                          <h3 className="text-xl sm:text-2xl font-serif text-stone-900 tracking-tight font-bold">
+                            {searchQuery ? `Results for "${searchQuery}"` : (collectionName || filterLabel || "Curated Selection")}
+                          </h3>
+                          <p className="text-[10px] text-stone-400 font-mono mt-0.5">{sortedFilteredList.length} fragrance{sortedFilteredList.length !== 1 ? "s" : ""}</p>
+                        </div>
                       </div>
                       <div className="flex items-center gap-3 self-start sm:self-auto">
                         <div className="flex items-center gap-1.5 border border-stone-200 rounded-full px-3 py-1.5 bg-stone-50">
@@ -3022,13 +3072,38 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
                         </div>
                         <button
                           type="button"
-                          onClick={() => { setSelectedCategory("All"); setSearchQuery(""); setProductSortBy("featured"); }}
+                          onClick={() => { setSelectedCategory("All"); setSearchQuery(""); setPriceFilter("all"); setProductSortBy("featured"); }}
                           className="text-[9px] uppercase tracking-widest text-stone-400 hover:text-red-500 transition-colors cursor-pointer font-mono"
                         >
                           ✕ Clear Filter
                         </button>
                       </div>
                     </div>
+
+                    {/* Price Quick-Filter Pills */}
+                    <div className="flex flex-wrap items-center gap-2 mb-6">
+                      {[
+                        { id: "all", label: "All Prices" },
+                        { id: "under-500", label: "Under ₹500" },
+                        { id: "500-1200", label: "₹500 – ₹1,200" },
+                        { id: "over-1200", label: "Luxury ₹1,200+" },
+                        { id: "wishlist", label: "Saved Wishlist" },
+                      ].map((pf) => (
+                        <button
+                          key={pf.id}
+                          type="button"
+                          onClick={() => setPriceFilter(pf.id as any)}
+                          className={`px-3.5 py-1.5 rounded-full text-[11px] font-sans font-medium transition-all cursor-pointer border ${
+                            priceFilter === pf.id
+                              ? "bg-stone-900 text-white border-stone-900"
+                              : "bg-stone-50 text-stone-600 border-stone-200 hover:border-stone-400"
+                          }`}
+                        >
+                          {pf.label}
+                        </button>
+                      ))}
+                    </div>
+
                     <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-6">
                       {sortedFilteredList.map((prod) => renderProductCard(prod))}
                     </div>
@@ -3176,10 +3251,29 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
                         </div>
                       </div>
                       <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-6">
-                        {sortProductsList(products).map((prod) => renderProductCard(prod))}
+                        {applyPriceAndSort(products).map((prod) => renderProductCard(prod))}
                       </div>
                     </div>
                   )}
+
+                  {/* Quick Price-Range Filter Bar */}
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                    {[
+                      { id: "under-500", label: "Under ₹500" },
+                      { id: "500-1200", label: "₹500 – ₹1,200" },
+                      { id: "over-1200", label: "Luxury ₹1,200+" },
+                      { id: "wishlist", label: "Saved Wishlist" },
+                    ].map((pf) => (
+                      <button
+                        key={pf.id}
+                        type="button"
+                        onClick={() => setPriceFilter(pf.id as any)}
+                        className="px-3.5 py-1.5 rounded-full bg-stone-50 hover:bg-stone-900 text-stone-700 hover:text-white border border-stone-200 text-[11px] font-sans font-medium transition-colors cursor-pointer"
+                      >
+                        {pf.label}
+                      </button>
+                    ))}
+                  </div>
 
                   {/* Shelf 1: Authentic Indian Attars */}
                   {(activeShelfTab === "all" || activeShelfTab === "authentic-attars") && (
@@ -4154,6 +4248,63 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
           </div>
         </section>
 
+        {/* RECENTLY EXPLORED FRAGRANCES STRIP */}
+        {(() => {
+          const recentProds = recentlyViewedIds
+            .map((rid) => products.find((p) => p.id === rid))
+            .filter((p): p is Product => Boolean(p));
+          if (recentProds.length === 0) return null;
+          return (
+            <section className="bg-[#FAF8F5] py-12 border-t border-stone-200/70" id="recently-viewed-section">
+              <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+                <div className="flex items-center justify-between mb-6">
+                  <div>
+                    <span className="text-[10px] font-mono uppercase tracking-[0.25em] text-[#A3483B] font-bold block">
+                      Personal Scent Trail
+                    </span>
+                    <h2 className="text-xl sm:text-2xl font-serif font-bold text-stone-900">
+                      Recently Explored Scents
+                    </h2>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRecentlyViewedIds([]);
+                      safeStorage.removeItem("ruh-recently-viewed");
+                    }}
+                    className="text-[10px] font-mono uppercase tracking-wider text-stone-400 hover:text-stone-700 cursor-pointer"
+                  >
+                    Clear History
+                  </button>
+                </div>
+                <div className="flex gap-4 overflow-x-auto pb-2 scrollbar-none">
+                  {recentProds.map((rp) => (
+                    <div
+                      key={rp.id}
+                      onClick={() => handleOpenPDP(rp)}
+                      className="w-44 sm:w-52 shrink-0 bg-white rounded-2xl border border-stone-200 p-3 cursor-pointer hover:shadow-md transition-all group"
+                    >
+                      <div className="aspect-square rounded-xl overflow-hidden bg-stone-50 mb-2.5">
+                        <img
+                          src={rp.image}
+                          alt={rp.name}
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                          referrerPolicy="no-referrer"
+                        />
+                      </div>
+                      <h4 className="text-xs font-serif font-bold text-stone-900 line-clamp-1">{rp.name}</h4>
+                      <div className="flex items-center justify-between mt-1">
+                        <span className="text-xs font-mono font-semibold text-stone-800">₹{rp.salePrice || rp.price}</span>
+                        <span className="text-[10px] text-[#A3483B] font-sans font-medium">Quick View →</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </section>
+          );
+        })()}
+
             </>
           } />
           <Route path="/product/:id" element={
@@ -4763,6 +4914,47 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
             ></iframe>
           </div>
         </div>
+      )}
+
+      {/* FLOATING FRAGRANCE COMPARISON BAR */}
+      {compareIds.length > 0 && (
+        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 bg-[#181512] text-white border border-[#D4BC96]/40 rounded-full px-4 sm:px-5 py-2.5 shadow-2xl flex items-center gap-3 sm:gap-4 max-w-[92vw]">
+          <div className="flex items-center gap-2 text-xs font-sans">
+            <GitCompareArrows className="w-4 h-4 text-[#D4BC96]" />
+            <span className="font-medium whitespace-nowrap">Compare Scents ({compareIds.length}/3)</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setIsCompareOpen(true)}
+            className="px-3.5 py-1.5 rounded-full bg-[#D4BC96] hover:bg-white text-stone-950 text-[10px] font-mono font-bold uppercase tracking-wider cursor-pointer transition-colors whitespace-nowrap"
+          >
+            Compare Now
+          </button>
+          <button
+            type="button"
+            onClick={() => setCompareIds([])}
+            className="text-stone-400 hover:text-white text-[10px] font-mono uppercase cursor-pointer"
+          >
+            Clear
+          </button>
+        </div>
+      )}
+
+      {/* FRAGRANCE COMPARISON STUDIO MODAL */}
+      {isCompareOpen && (
+        <Suspense fallback={null}>
+          <CompareFragrancesModal
+            isOpen={isCompareOpen}
+            onClose={() => setIsCompareOpen(false)}
+            products={compareIds.map((id) => products.find((p) => p.id === id)).filter((p): p is Product => Boolean(p))}
+            onRemoveProduct={(id) => setCompareIds((prev) => prev.filter((cid) => cid !== id))}
+            onAddToCart={(prod, size) => {
+              handleAddToCart(prod, size);
+              setIsCompareOpen(false);
+              setIsCartOpen(true);
+            }}
+          />
+        </Suspense>
       )}
 
       {/* FLOATING RICH NOTIFICATION TOASTERS */}
