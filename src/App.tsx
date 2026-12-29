@@ -27,7 +27,9 @@ import {
   Truck,
   Image as ImageIcon,
   Upload,
-  Link2
+  Link2,
+  Heart,
+  ArrowUpDown
 } from 'lucide-react';
 import { PRODUCTS, BLOG_ARTICLES, PRE_SEEDED_REVIEWS, DEFAULT_FAQS } from './data/mockData';
 import { Product, CartItem, Review, BlogArticle, Order, Coupon, SiteSettings, UserAccount, Collection, Founder, FAQItem, getEmbedVideoUrl, isEmbedIframe, extractYouTubeId } from './types';
@@ -45,6 +47,7 @@ import FaqSection from './components/FaqSection';
 import CategorySlider from './components/CategorySlider';
 import SandalwoodRitual from './components/SandalwoodRitual';
 import { uploadVideoFile } from './utils/mediaUpload';
+import { compressImageFile, estimateJsonBytes, MAX_FIRESTORE_DOC_BYTES } from './utils/imageCompress';
 
 // Lazy-loaded routes, heavy experiential modals, and 3D scenes (reduces initial JS bundle by >1.5MB for fast mobile LCP)
 const ProductPage = lazy(() => import("./pages/ProductPage"));
@@ -260,6 +263,7 @@ export default function App() {
   const location = useLocation();
   const [activeSection, setActiveSection] = useState("hero");
   const [activeShelfTab, setActiveShelfTab] = useState<string>("all");
+  const [productSortBy, setProductSortBy] = useState<"featured" | "price-asc" | "price-desc" | "rating">("featured");
 
   // Dynamic Products collection
   const [products, setProducts] = useState<Product[]>(() => {
@@ -957,15 +961,17 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
   const handleHeroPhotoDeviceUpload = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const base64 = reader.result as string;
-      await updateCoverPhoto(base64);
+    try {
+      const compressed = await compressImageFile(file, { maxWidth: 1200, maxHeight: 1200, quality: 0.72 });
+      await updateCoverPhoto(compressed);
       setHeroMode('photo');
       await updateSiteSettings(prev => ({ ...prev, heroMediaType: 'photo' }));
-      showToast("Hero cover photo updated and published live!", "success");
-    };
-    reader.readAsDataURL(file);
+      showToast("Hero cover photo compressed & published live!", "success");
+    } catch (err: any) {
+      showToast(err?.message || "Failed to process hero photo.", "warning");
+    } finally {
+      e.target.value = "";
+    }
   };
 
   const handleSwitchHeroMode = async (mode: '3d' | 'video' | 'photo') => {
@@ -1522,6 +1528,11 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
       resolved = newVal;
     }
     const sanitized = cleanForFirestore(resolved);
+    if (estimateJsonBytes(sanitized) > MAX_FIRESTORE_DOC_BYTES) {
+      showToast("Site settings payload is too large (>920KB). Please use image URLs or smaller images.", "warning");
+      writeLockRef.current["site"] = false;
+      return;
+    }
     setSiteSettings(sanitized);
     siteSettingsRef.current = sanitized;
     safeStorage.setItem("ruh-site-settings", JSON.stringify(sanitized));
@@ -1650,34 +1661,34 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     } else {
       resolved = newVal;
     }
-    const sanitized = cleanForFirestore(resolved);
+    const sanitized = cleanForFirestore(resolved)
+      .map((p) => normalizeProduct(p))
+      .filter((p): p is Product => p !== null);
     setProducts(sanitized);
     productsRef.current = sanitized;
     safeStorage.setItem("ruh-products", JSON.stringify(sanitized));
     try {
       await ensureAdminAuth();
+      const prevMap = new Map(previousProducts.map(p => [p.id, JSON.stringify(p)]));
       const currentIds = new Set(sanitized.map(p => p.id));
       const deletedIds = previousProducts.filter(p => !currentIds.has(p.id)).map(p => p.id);
+      const changedProducts = sanitized.filter(p => prevMap.get(p.id) !== JSON.stringify(p));
 
-      try {
-        const batch = writeBatch(db);
-        for (const id of deletedIds) {
-          batch.delete(doc(db, "products", id));
-        }
-        for (const p of sanitized) {
-          batch.set(doc(db, "products", p.id), p);
-        }
-        await batch.commit();
-      } catch (err) {
-        console.warn("Primary products collection write failed (falling back to live broadcast channel):", err);
-      }
-
-      // Live broadcast channel - writes individually to bypass 1MB doc ceiling and sync seamlessly
+      const ops: Promise<any>[] = [];
       for (const id of deletedIds) {
-        deleteDoc(doc(db, "reviews", `prod_${id}`)).catch(() => {});
+        ops.push(deleteDoc(doc(db, "products", id)).catch(() => {}));
+        ops.push(deleteDoc(doc(db, "reviews", `prod_${id}`)).catch(() => {}));
       }
-      for (const p of sanitized) {
-        setDoc(doc(db, "reviews", `prod_${p.id}`), { ...p, _isProduct: true }, { merge: true }).catch(() => {});
+      for (const p of changedProducts) {
+        if (estimateJsonBytes(p) > MAX_FIRESTORE_DOC_BYTES) {
+          showToast(`"${p.name}" exceeds Firestore's 1MB limit. Use smaller images or image URLs.`, "warning");
+          continue;
+        }
+        ops.push(withTimeout(setDoc(doc(db, "products", p.id), p)));
+        ops.push(setDoc(doc(db, "reviews", `prod_${p.id}`), { ...p, _isProduct: true }, { merge: true }).catch(() => {}));
+      }
+      if (ops.length > 0) {
+        await Promise.all(ops);
       }
       setFirestorePermissionError(false);
     } catch (e) {
@@ -1702,25 +1713,22 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     safeStorage.setItem("ruh-blog-articles", JSON.stringify(sanitized));
     try {
       await ensureAdminAuth();
+      const prevMap = new Map(previousBlogs.map(b => [b.id, JSON.stringify(b)]));
       const currentIds = new Set(sanitized.map(b => b.id));
       const deletedIds = previousBlogs.filter(b => !currentIds.has(b.id)).map(b => b.id);
-      try {
-        const batch = writeBatch(db);
-        for (const id of deletedIds) {
-          batch.delete(doc(db, "blogArticles", id));
-        }
-        for (const b of sanitized) {
-          batch.set(doc(db, "blogArticles", b.id), b);
-        }
-        await batch.commit();
-      } catch (err) {
-        console.warn("Primary blogArticles write failed (falling back to live broadcast channel):", err);
-      }
+      const changedBlogs = sanitized.filter(b => prevMap.get(b.id) !== JSON.stringify(b));
+
+      const ops: Promise<any>[] = [];
       for (const id of deletedIds) {
-        deleteDoc(doc(db, "reviews", `blog_${id}`)).catch(() => {});
+        ops.push(deleteDoc(doc(db, "blogArticles", id)).catch(() => {}));
+        ops.push(deleteDoc(doc(db, "reviews", `blog_${id}`)).catch(() => {}));
       }
-      for (const b of sanitized) {
-        setDoc(doc(db, "reviews", `blog_${b.id}`), { ...b, _isBlog: true }, { merge: true }).catch(() => {});
+      for (const b of changedBlogs) {
+        ops.push(withTimeout(setDoc(doc(db, "blogArticles", b.id), b)));
+        ops.push(setDoc(doc(db, "reviews", `blog_${b.id}`), { ...b, _isBlog: true }, { merge: true }).catch(() => {}));
+      }
+      if (ops.length > 0) {
+        await Promise.all(ops);
       }
       setFirestorePermissionError(false);
     } catch (e) {
@@ -1745,25 +1753,22 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     safeStorage.setItem("ruh-coupons", JSON.stringify(sanitized));
     try {
       await ensureAdminAuth();
+      const prevMap = new Map(previousCoupons.map(c => [c.code, JSON.stringify(c)]));
       const currentCodes = new Set(sanitized.map(c => c.code));
       const deletedCodes = previousCoupons.filter(c => !currentCodes.has(c.code)).map(c => c.code);
-      try {
-        const batch = writeBatch(db);
-        for (const code of deletedCodes) {
-          batch.delete(doc(db, "coupons", code));
-        }
-        for (const c of sanitized) {
-          batch.set(doc(db, "coupons", c.code), c);
-        }
-        await batch.commit();
-      } catch (err) {
-        console.warn("Primary coupons write failed (falling back to live broadcast channel):", err);
-      }
+      const changedCoupons = sanitized.filter(c => prevMap.get(c.code) !== JSON.stringify(c));
+
+      const ops: Promise<any>[] = [];
       for (const code of deletedCodes) {
-        deleteDoc(doc(db, "reviews", `coupon_${code}`)).catch(() => {});
+        ops.push(deleteDoc(doc(db, "coupons", code)).catch(() => {}));
+        ops.push(deleteDoc(doc(db, "reviews", `coupon_${code}`)).catch(() => {}));
       }
-      for (const c of sanitized) {
-        setDoc(doc(db, "reviews", `coupon_${c.code}`), { ...c, _isCoupon: true }, { merge: true }).catch(() => {});
+      for (const c of changedCoupons) {
+        ops.push(withTimeout(setDoc(doc(db, "coupons", c.code), c)));
+        ops.push(setDoc(doc(db, "reviews", `coupon_${c.code}`), { ...c, _isCoupon: true }, { merge: true }).catch(() => {}));
+      }
+      if (ops.length > 0) {
+        await Promise.all(ops);
       }
       setFirestorePermissionError(false);
     } catch (e) {
@@ -1788,16 +1793,21 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     safeStorage.setItem("ruh-reviews", JSON.stringify(sanitized));
     try {
       await ensureAdminAuth();
-      const batch = writeBatch(db);
+      const prevMap = new Map(previousReviews.map(r => [r.id, JSON.stringify(r)]));
       const currentIds = new Set(sanitized.map(r => r.id));
       const deletedIds = previousReviews.filter(r => !currentIds.has(r.id)).map(r => r.id);
+      const changedReviews = sanitized.filter(r => prevMap.get(r.id) !== JSON.stringify(r));
+
+      const ops: Promise<any>[] = [];
       for (const id of deletedIds) {
-        batch.delete(doc(db, "reviews", id));
+        ops.push(withTimeout(deleteDoc(doc(db, "reviews", id))));
       }
-      for (const r of sanitized) {
-        batch.set(doc(db, "reviews", r.id), r);
+      for (const r of changedReviews) {
+        ops.push(withTimeout(setDoc(doc(db, "reviews", r.id), r)));
       }
-      await withTimeout(batch.commit());
+      if (ops.length > 0) {
+        await Promise.all(ops);
+      }
       setFirestorePermissionError(false);
     } catch (e) {
       handleFirestoreWriteCatch(e, "reviews");
@@ -1824,14 +1834,20 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
 
     try {
       await ensureAdminAuth().catch(() => null);
+      const prevMap = new Map(previousOrders.map(o => [o.id, JSON.stringify(o)]));
       const currentIds = new Set(sanitized.map(o => o.id));
       const deletedIds = previousOrders.filter(o => !currentIds.has(o.id)).map(o => o.id);
+      const changedOrders = sanitized.filter(o => prevMap.get(o.id) !== JSON.stringify(o));
 
+      const ops: Promise<any>[] = [];
       for (const id of deletedIds) {
-        deleteDoc(doc(db, "orders", id)).catch(() => {});
+        ops.push(deleteDoc(doc(db, "orders", id)).catch(() => {}));
       }
-      for (const o of sanitized) {
-        setDoc(doc(db, "orders", o.id), o).catch(() => {});
+      for (const o of changedOrders) {
+        ops.push(withTimeout(setDoc(doc(db, "orders", o.id), o)).catch(() => {}));
+      }
+      if (ops.length > 0) {
+        await Promise.all(ops);
       }
       setFirestorePermissionError(false);
     } catch (e) {
@@ -2605,11 +2621,7 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
         <CategorySlider
           collections={collections}
           onSelectCategory={(catId) => {
-            if (catId === "Discovery Set" || catId === "Authentic Indian Attars" || catId === "Eau De Parfum" || catId === "Modern Attars" || catId === "Indian Artisanal fragrances") {
-              handleSelectCategory(catId);
-            } else {
-              handleSelectCategory("All");
-            }
+            handleSelectCategory(catId || "All");
             handleSectionNavigate("shop");
           }}
           selectedCategory={selectedCategory}
@@ -2792,6 +2804,37 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
                             SALE
                           </div>
                         )}
+                        {/* Quick View & Wishlist Actions */}
+                        <div className="absolute top-2.5 right-2.5 flex flex-col gap-1.5 z-10">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleToggleWishlist(prod.id);
+                            }}
+                            aria-label={isProductWishlisted(prod.id) ? `Remove ${prod.name} from wishlist` : `Save ${prod.name} to wishlist`}
+                            title={isProductWishlisted(prod.id) ? "Saved to Wishlist" : "Save to Wishlist"}
+                            className={`w-8 h-8 rounded-full flex items-center justify-center backdrop-blur-sm border transition-all cursor-pointer shadow-xs ${
+                              isProductWishlisted(prod.id)
+                                ? "bg-[#A3483B] border-[#A3483B] text-white"
+                                : "bg-white/90 border-stone-200 text-stone-700 hover:bg-white hover:text-[#A3483B]"
+                            }`}
+                          >
+                            <Heart className={`w-3.5 h-3.5 ${isProductWishlisted(prod.id) ? "fill-current" : ""}`} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleOpenPDP(prod);
+                            }}
+                            aria-label={`Quick view ${prod.name}`}
+                            title="Quick View Notes & Details"
+                            className="w-8 h-8 rounded-full bg-white/90 hover:bg-stone-900 border border-stone-200 text-stone-700 hover:text-white flex items-center justify-center backdrop-blur-sm transition-all cursor-pointer shadow-xs"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
 
                       {/* Content block */}
@@ -2854,6 +2897,29 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
                 );
               };
 
+              // Apply sort helper for catalog & search views
+              const sortProductsList = (list: Product[]) => {
+                if (productSortBy === "featured") return list;
+                return [...list].sort((a, b) => {
+                  const priceA = Number(a.salePrice || a.price || 0);
+                  const priceB = Number(b.salePrice || b.price || 0);
+                  if (productSortBy === "price-asc") return priceA - priceB;
+                  if (productSortBy === "price-desc") return priceB - priceA;
+                  if (productSortBy === "rating") return (Number(b.rating) || 0) - (Number(a.rating) || 0);
+                  return 0;
+                });
+              };
+              const sortedFilteredList = sortProductsList(filteredList);
+
+              // Live free-shipping progress bar state
+              const freeShippingGoal = siteSettings?.freeShippingThreshold || 600;
+              const currentCartSubtotal = cart.reduce((sum, item) => {
+                const lp = products.find(p => p.id === item.product.id) || item.product;
+                const sv = lp.variants?.find(v => v.size === item.selectedSize);
+                return sum + (Number(sv ? sv.salePrice : lp.salePrice || lp.price || 0) * item.quantity);
+              }, 0);
+              const shippingProgressPct = Math.min(100, Math.round((currentCartSubtotal / freeShippingGoal) * 100));
+
               // If filtering by specific search or category, show filtered grid with back button
               if (selectedCategory !== "All" || searchQuery !== "") {
                 const collectionName = selectedCategory !== "All" 
@@ -2861,7 +2927,7 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
                   : null;
                 return (
                   <div>
-                    {/* Collection Header — Back nav + title */}
+                    {/* Collection Header — Back nav + title + sort */}
                     <div
                       id={`collection-grid-header-${selectedCategory}`}
                       className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-stone-200 pb-4 mb-8 scroll-mt-24"
@@ -2887,7 +2953,7 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
                             <h3 className="text-xl sm:text-2xl font-serif text-stone-900 tracking-tight font-bold">
                               {collectionName}
                             </h3>
-                            <p className="text-[10px] text-stone-400 font-mono mt-0.5">{filteredList.length} fragrance{filteredList.length !== 1 ? "s" : ""}</p>
+                            <p className="text-[10px] text-stone-400 font-mono mt-0.5">{sortedFilteredList.length} fragrance{sortedFilteredList.length !== 1 ? "s" : ""}</p>
                           </div>
                         )}
                         {searchQuery && (
@@ -2895,20 +2961,36 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
                             <h3 className="text-xl sm:text-2xl font-serif text-stone-900 tracking-tight font-bold">
                               Results for "{searchQuery}"
                             </h3>
-                            <p className="text-[10px] text-stone-400 font-mono mt-0.5">{filteredList.length} found</p>
+                            <p className="text-[10px] text-stone-400 font-mono mt-0.5">{sortedFilteredList.length} found</p>
                           </div>
                         )}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => { setSelectedCategory("All"); setSearchQuery(""); }}
-                        className="self-start sm:self-auto text-[9px] uppercase tracking-widest text-stone-400 hover:text-red-500 transition-colors cursor-pointer font-mono"
-                      >
-                        ✕ Clear Filter
-                      </button>
+                      <div className="flex items-center gap-3 self-start sm:self-auto">
+                        <div className="flex items-center gap-1.5 border border-stone-200 rounded-full px-3 py-1.5 bg-stone-50">
+                          <ArrowUpDown className="w-3 h-3 text-stone-500" />
+                          <select
+                            aria-label="Sort fragrances"
+                            value={productSortBy}
+                            onChange={(e) => setProductSortBy(e.target.value as any)}
+                            className="bg-transparent text-[11px] font-sans text-stone-700 focus:outline-none cursor-pointer"
+                          >
+                            <option value="featured">Sort: Featured</option>
+                            <option value="price-asc">Price: Low to High</option>
+                            <option value="price-desc">Price: High to Low</option>
+                            <option value="rating">Top Rated</option>
+                          </select>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => { setSelectedCategory("All"); setSearchQuery(""); setProductSortBy("featured"); }}
+                          className="text-[9px] uppercase tracking-widest text-stone-400 hover:text-red-500 transition-colors cursor-pointer font-mono"
+                        >
+                          ✕ Clear Filter
+                        </button>
+                      </div>
                     </div>
                     <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-6">
-                      {filteredList.map((prod) => renderProductCard(prod))}
+                      {sortedFilteredList.map((prod) => renderProductCard(prod))}
                     </div>
                   </div>
                 );
@@ -2959,10 +3041,48 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
                 { id: "artisanal", label: "Artisanal Fragrances" },
                 { id: "bestsellers", label: "Best Selling" },
                 { id: "edp", label: "Eau De Parfum" },
+                { id: "catalog", label: `Full Catalog (${products.length})` },
               ];
 
               return (
                 <div className="space-y-12 sm:space-y-16">
+                  {/* Live Free Shipping Progress Banner */}
+                  <div className="rounded-2xl bg-[#FAF8F5] border border-stone-200/80 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 text-xs text-stone-700 font-sans">
+                      <Truck className="w-4 h-4 text-[#A3483B] shrink-0" />
+                      {currentCartSubtotal >= freeShippingGoal ? (
+                        <span>
+                          Complimentary Pan-India delivery <strong className="text-emerald-700">unlocked</strong> for your bag!
+                        </span>
+                      ) : currentCartSubtotal > 0 ? (
+                        <span>
+                          Add <strong>₹{freeShippingGoal - currentCartSubtotal}</strong> more for <strong>Free Pan-India Delivery</strong>
+                        </span>
+                      ) : (
+                        <span>
+                          Complimentary Pan-India shipping on orders above <strong>₹{freeShippingGoal}</strong>
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-3 sm:min-w-[220px]">
+                      <div className="flex-1 h-1.5 bg-stone-200 rounded-full overflow-hidden">
+                        <div
+                          className={`h-full transition-all duration-500 ${currentCartSubtotal >= freeShippingGoal ? "bg-emerald-600" : "bg-[#A3483B]"}`}
+                          style={{ width: `${shippingProgressPct}%` }}
+                        />
+                      </div>
+                      {cart.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setIsCartOpen(true)}
+                          className="text-[10px] font-mono uppercase tracking-wider font-bold text-stone-900 hover:text-[#A3483B] cursor-pointer shrink-0"
+                        >
+                          View Bag ({cart.reduce((s, i) => s + i.quantity, 0)})
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
                   {/* fix #10 – sticky tab bar: users always see the 4 categories while scrolling,
                       breaking the "4 identical grids in a row" effect */}
                   <div className="sticky top-16 z-20 bg-white -mx-4 sm:-mx-6 lg:-mx-8 px-4 sm:px-6 lg:px-8 py-3 border-b border-stone-200 shadow-xs">
@@ -2987,6 +3107,39 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
                     })}
                     </div>
                   </div>{/* end sticky tab bar wrapper */}
+
+                  {/* Full Catalog Tab with Sorting */}
+                  {activeShelfTab === "catalog" && (
+                    <div className="space-y-6 scroll-mt-24" id="shelf-full-catalog">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div>
+                          <h2 className="text-2xl sm:text-3xl font-serif text-stone-900 tracking-tight font-bold">
+                            Complete Olfactory Archive
+                          </h2>
+                          <p className="text-xs sm:text-sm text-stone-600 font-normal mt-1">
+                            Every attar, Eau de Parfum, and discovery coffret in the Ruh Imperium registry.
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5 border border-stone-200 rounded-full px-3 py-1.5 bg-stone-50 self-start sm:self-auto">
+                          <ArrowUpDown className="w-3.5 h-3.5 text-stone-500" />
+                          <select
+                            aria-label="Sort full catalog"
+                            value={productSortBy}
+                            onChange={(e) => setProductSortBy(e.target.value as any)}
+                            className="bg-transparent text-xs font-sans text-stone-700 focus:outline-none cursor-pointer"
+                          >
+                            <option value="featured">Sort: Featured</option>
+                            <option value="price-asc">Price: Low to High</option>
+                            <option value="price-desc">Price: High to Low</option>
+                            <option value="rating">Top Rated</option>
+                          </select>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-6">
+                        {sortProductsList(products).map((prod) => renderProductCard(prod))}
+                      </div>
+                    </div>
+                  )}
 
                   {/* Shelf 1: Authentic Indian Attars */}
                   {(activeShelfTab === "all" || activeShelfTab === "authentic-attars") && (

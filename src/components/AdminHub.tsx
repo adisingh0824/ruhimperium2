@@ -36,9 +36,13 @@ import {
   Youtube,
   Film,
   Play,
-  Link2
+  Link2,
+  Download,
+  RotateCcw
 } from "lucide-react";
 import { Product, Order, Coupon, SiteSettings, BlogArticle, Collection, Founder, Review, MapSpot, FAQItem, getEmbedVideoUrl, isEmbedIframe, extractYouTubeId } from "../types";
+import { PRODUCTS, BLOG_ARTICLES } from "../data/mockData";
+import { compressImageFile } from "../utils/imageCompress";
 import { storage, db, auth, withTimeout } from "../config/firebase";
 import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
 import { doc, setDoc, onSnapshot } from "firebase/firestore";
@@ -456,37 +460,17 @@ export default function AdminHub({
     }
   };
 
-  // Compress image before Base64 encoding to bypass Firebase Storage completely and stay well under Firestore 1MB limits
+  // Compress image before Base64 encoding to stay well under Firestore 1MB limits
   const compressAndEncodeBase64 = (file: File, callback: (base64: string) => void) => {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const img = new Image();
-      img.onload = () => {
-        const canvas = document.createElement("canvas");
-        const MAX_WIDTH = 600;
-        const MAX_HEIGHT = 600;
-        let width = img.width;
-        let height = img.height;
-        if (width > height) {
-          if (width > MAX_WIDTH) {
-            height *= MAX_WIDTH / width;
-            width = MAX_WIDTH;
-          }
-        } else {
-          if (height > MAX_HEIGHT) {
-            width *= MAX_HEIGHT / height;
-            height = MAX_HEIGHT;
-          }
-        }
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext("2d");
-        ctx?.drawImage(img, 0, 0, width, height);
-        callback(canvas.toDataURL("image/jpeg", 0.6)); // High compression, very small string
-      };
-      img.src = e.target?.result as string;
-    };
-    reader.readAsDataURL(file);
+    compressImageFile(file, { maxWidth: 640, maxHeight: 640, quality: 0.65 })
+      .then(callback)
+      .catch(() => {
+        const reader = new FileReader();
+        reader.onload = (e) => {
+          if (typeof e.target?.result === "string") callback(e.target.result);
+        };
+        reader.readAsDataURL(file);
+      });
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>, callback: (url: string) => void) => {
@@ -1073,7 +1057,60 @@ export default function AdminHub({
                       </p>
                     </div>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const backup = {
+                          exportedAt: new Date().toISOString(),
+                          products,
+                          orders,
+                          collections,
+                          coupons,
+                          blogArticles,
+                          reviews,
+                          founders: parentFounders,
+                          siteSettings: parentSiteSettings
+                        };
+                        const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement("a");
+                        a.href = url;
+                        a.download = `ruhimperium-db-backup-${new Date().toISOString().slice(0, 10)}.json`;
+                        a.click();
+                        URL.revokeObjectURL(url);
+                      }}
+                      className="px-3 py-1.5 bg-white hover:bg-sand-100 text-sand-700 text-[10px] font-mono uppercase tracking-wider rounded-lg border border-sand-200 shadow-2xs transition-all cursor-pointer flex items-center gap-1.5"
+                      title="Download full JSON backup of your store database"
+                    >
+                      <Download className="w-3 h-3 text-emerald-600" />
+                      <span>Export Backup</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const existingIds = new Set(products.map((p) => p.id));
+                        const missingProds = PRODUCTS.filter((p) => !existingIds.has(p.id));
+                        const existingBlogIds = new Set(blogArticles.map((b) => b.id));
+                        const missingBlogs = BLOG_ARTICLES.filter((b) => !existingBlogIds.has(b.id));
+                        if (missingProds.length === 0 && missingBlogs.length === 0) {
+                          alert(`✅ All ${PRODUCTS.length} core catalog items and ${BLOG_ARTICLES.length} journal articles are already present in the database (${products.length} total products).`);
+                          return;
+                        }
+                        if (missingProds.length > 0) {
+                          setProducts((prev) => [...prev, ...missingProds]);
+                        }
+                        if (missingBlogs.length > 0) {
+                          setBlogArticles((prev) => [...prev, ...missingBlogs]);
+                        }
+                        alert(`✅ Restored ${missingProds.length} missing product(s) and ${missingBlogs.length} journal article(s) to Firestore!`);
+                      }}
+                      className="px-3 py-1.5 bg-white hover:bg-sand-100 text-sand-700 text-[10px] font-mono uppercase tracking-wider rounded-lg border border-sand-200 shadow-2xs transition-all cursor-pointer flex items-center gap-1.5"
+                      title="Restore any missing default products or articles without overwriting your custom items"
+                    >
+                      <RotateCcw className="w-3 h-3 text-amber-600" />
+                      <span>Restore Missing ({PRODUCTS.filter(p => !products.some(ep => ep.id === p.id)).length})</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
@@ -1141,6 +1178,19 @@ service cloud.firestore {
                       <ExternalLink className="w-3 h-3" />
                     </a>
                   </div>
+                </div>
+                <div className="mt-3 pt-3 border-t border-sand-200/70 flex flex-wrap gap-3 text-[10px] font-mono text-sand-600">
+                  <span>Products: <strong className="text-sand-900">{products.length}</strong></span>
+                  <span>•</span>
+                  <span>Orders: <strong className="text-sand-900">{orders.length}</strong></span>
+                  <span>•</span>
+                  <span>Reviews: <strong className="text-sand-900">{reviews.length}</strong></span>
+                  <span>•</span>
+                  <span>Coupons: <strong className="text-sand-900">{coupons.length}</strong></span>
+                  <span>•</span>
+                  <span>Articles: <strong className="text-sand-900">{blogArticles.length}</strong></span>
+                  <span>•</span>
+                  <span>Collections: <strong className="text-sand-900">{collections.length}</strong></span>
                 </div>
               </div>
 
