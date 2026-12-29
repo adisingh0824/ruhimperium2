@@ -39,14 +39,70 @@ try {
 }
 export const analytics = analyticsInstance;
 
+const ADMIN_FIREBASE_EMAILS = new Set([
+  "sadityasingh7990@gmail.com",
+  "admin@ruhimperium.com",
+]);
+
+export const isAdminFirebaseEmail = (email?: string | null): boolean => {
+  if (!email) return false;
+  return ADMIN_FIREBASE_EMAILS.has(email.trim().toLowerCase());
+};
+
+/**
+ * Signs into Firebase Auth using the provided admin credentials so Firestore
+ * security rules (`isAdmin()`) authorize writes and deletes from any device.
+ */
+export const signInAdminFirebase = async (
+  emailInput?: string,
+  passwordInput?: string
+) => {
+  await auth.authStateReady().catch(() => {});
+  if (auth.currentUser && isAdminFirebaseEmail(auth.currentUser.email)) {
+    return auth.currentUser;
+  }
+
+  const trimmedEmail = emailInput?.trim().toLowerCase();
+  const trimmedPass = passwordInput?.trim();
+  const envEmail = import.meta.env.VITE_ADMIN_EMAIL?.trim().toLowerCase();
+  const envPass = import.meta.env.VITE_ADMIN_PASSWORD?.trim();
+
+  const candidates: Array<{ email: string; password: string }> = [];
+  if (trimmedEmail && trimmedPass && isAdminFirebaseEmail(trimmedEmail)) {
+    candidates.push({ email: trimmedEmail, password: trimmedPass });
+  }
+  if (trimmedPass) {
+    candidates.push({ email: "sadityasingh7990@gmail.com", password: trimmedPass });
+    candidates.push({ email: "admin@ruhimperium.com", password: trimmedPass });
+  }
+  if (envEmail && envPass) {
+    candidates.push({ email: envEmail, password: envPass });
+  }
+
+  const seen = new Set<string>();
+  for (const c of candidates) {
+    const key = `${c.email}:${c.password}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    try {
+      const cred = await signInWithEmailAndPassword(auth, c.email, c.password);
+      return cred.user;
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+};
+
 /**
  * Ensures an active Firebase Auth session matching the admin security rules.
- * Credentials are loaded ONLY from environment variables (never hardcoded in source).
+ * Waits for Firebase Auth persistence hydration before falling back to env vars.
  */
 let authInProgressPromise: Promise<any> | null = null;
 
 export const ensureAdminAuth = async () => {
-  if (auth.currentUser) {
+  await auth.authStateReady().catch(() => {});
+  if (auth.currentUser && isAdminFirebaseEmail(auth.currentUser.email)) {
     return auth.currentUser;
   }
 
@@ -55,20 +111,17 @@ export const ensureAdminAuth = async () => {
   }
 
   authInProgressPromise = (async () => {
-    // Credentials come exclusively from .env — never hardcoded in source code
     const adminEmail = import.meta.env.VITE_ADMIN_EMAIL?.trim();
     const adminPassword = import.meta.env.VITE_ADMIN_PASSWORD?.trim();
 
     if (!adminEmail || !adminPassword) {
-      console.warn("[Auth] Admin credentials not configured in environment variables.");
       return null;
     }
 
     try {
       const cred = await signInWithEmailAndPassword(auth, adminEmail, adminPassword);
       return cred.user;
-    } catch (e: any) {
-      // Silently fail — do not log credential details
+    } catch {
       return null;
     }
   })().finally(() => {

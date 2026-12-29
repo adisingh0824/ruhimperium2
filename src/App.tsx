@@ -1059,7 +1059,11 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
             } catch (e) {}
           }
         }
-        setSiteSettings(prev => ({ ...prev, ...cleaned }));
+        setSiteSettings(prev => {
+          const next = { ...prev, ...cleaned };
+          siteSettingsRef.current = next;
+          return next;
+        });
       } else {
         if (!isAdminLoggedInRef.current || initPendingRef.current["site"]) return;
         initPendingRef.current["site"] = true;
@@ -1120,7 +1124,10 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
           const normalized = normalizeProduct(d.data(), d.id);
           if (normalized) list.push(normalized);
         });
-        if (list.length > 0) setProducts(list);
+        if (list.length > 0) {
+          productsRef.current = list;
+          setProducts(list);
+        }
       } else {
         if (!isAdminLoggedInRef.current || initPendingRef.current["products"]) return;
         initPendingRef.current["products"] = true;
@@ -1149,6 +1156,7 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
             list.push({ ...raw, id: raw.id || d.id });
           }
         });
+        blogArticlesRef.current = list;
         setBlogArticles(list);
       } else {
         if (!isAdminLoggedInRef.current || initPendingRef.current["blogs"]) return;
@@ -1178,6 +1186,7 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
             list.push({ ...raw, code: raw.code || d.id });
           }
         });
+        couponsRef.current = list;
         setCoupons(list);
       } else {
         if (!isAdminLoggedInRef.current || initPendingRef.current["coupons"]) return;
@@ -1204,7 +1213,6 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     const unsubscribeReviews = onSnapshot(collection(db, "reviews"), async (snap) => {
       if (!snap.empty) {
         const list: Review[] = [];
-        const liveProducts: Product[] = [];
         snap.forEach((d) => {
           // Never allow internal/non-review documents in reviews list
           if (
@@ -1212,31 +1220,19 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
             d.id.startsWith("order_") ||
             d.id.startsWith("coupon_") ||
             d.id.startsWith("blog_") ||
+            d.id.startsWith("prod_") ||
             d.id.startsWith("test_")
           ) return;
           const data = d.data();
           if (!data || typeof data !== "object") return;
-          if ((data as any)._isOrder || (data as any)._isCoupon || (data as any)._isBlog || (data as any)._test) return;
-          if (d.id.startsWith("prod_") || (data as any)._isProduct) {
-            const normalized = normalizeProduct(data, d.id.replace(/^prod_/, ""));
-            if (normalized) liveProducts.push(normalized);
-            return;
-          }
+          if ((data as any)._isOrder || (data as any)._isCoupon || (data as any)._isBlog || (data as any)._isProduct || (data as any)._test) return;
           if (typeof (data as any).author !== "string" || typeof (data as any).text !== "string") return;
           const r = data as Review;
           list.push({ ...r, id: r.id || d.id });
         });
         if (!writeLockRef.current["reviews"]) {
+          reviewsRef.current = list;
           setReviews(list);
-        }
-        if (liveProducts.length > 0 && !writeLockRef.current["products"]) {
-          setProducts(prev => {
-            const map = new Map(prev.map(p => [p.id, p]));
-            liveProducts.forEach(p => map.set(p.id, p));
-            const merged = Array.from(map.values());
-            safeStorage.setItem("ruh-products", JSON.stringify(merged));
-            return merged;
-          });
         }
       } else {
         if (!isAdminLoggedInRef.current || initPendingRef.current["reviews"]) return;
@@ -1264,6 +1260,7 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
         if (writeLockRef.current["founders"]) return;
         const data = snap.data()?.list as Founder[] | undefined;
         if (Array.isArray(data) && data.length > 0) {
+          foundersRef.current = data;
           setFounders(data);
         }
       } else {
@@ -1512,10 +1509,24 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
       const u = await ensureAdminAuth().catch(() => null);
       if (!u) {
         setFirestorePermissionError(true);
+        showToast(`⚠️ Cloud sync failed for ${entity}: please reconnect your Admin password in Admin Hub so changes save to all devices.`, "warning");
       } else {
         setFirestorePermissionError(false);
+        showToast(`⚠️ Permission denied while updating ${entity}. Check Firestore rules or Admin account.`, "warning");
       }
+    } else {
+      showToast(`⚠️ Failed to sync ${entity} to cloud: ${err?.message || "network error"}`, "warning");
     }
+  };
+
+  const requireAdminCloudSession = async (entity: string): Promise<boolean> => {
+    const authUser = await ensureAdminAuth();
+    if (!authUser) {
+      setFirestorePermissionError(true);
+      showToast(`⚠️ Cloud sync disconnected for ${entity}: enter your admin password in the Admin Hub banner to sync across devices.`, "warning");
+      return false;
+    }
+    return true;
   };
 
   // Write wrappers to push updates incrementally to Firestore
@@ -1537,7 +1548,7 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     siteSettingsRef.current = sanitized;
     safeStorage.setItem("ruh-site-settings", JSON.stringify(sanitized));
     try {
-      await ensureAdminAuth();
+      if (!(await requireAdminCloudSession("settings"))) return;
       await withTimeout(Promise.all([
         setDoc(doc(db, "settings", "site"), sanitized, { merge: true }),
         setDoc(doc(db, "reviews", "_app_site_settings"), {
@@ -1549,7 +1560,7 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     } catch (e) {
       handleFirestoreWriteCatch(e, "settings");
     } finally {
-      setTimeout(() => { writeLockRef.current["site"] = false; }, 1000);
+      setTimeout(() => { writeLockRef.current["site"] = false; }, 2500);
     }
   };
 
@@ -1566,17 +1577,19 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     foundersRef.current = sanitized;
     safeStorage.setItem("ruh-founders", JSON.stringify(sanitized));
     try {
-      await ensureAdminAuth();
-      setDoc(doc(db, "settings", "founders"), { list: sanitized }).catch(() => {});
-      await withTimeout(setDoc(doc(db, "reviews", "_app_founders"), {
-        list: sanitized,
-        updatedAt: new Date().toISOString()
-      }, { merge: true }));
+      if (!(await requireAdminCloudSession("founders"))) return;
+      await withTimeout(Promise.all([
+        setDoc(doc(db, "settings", "founders"), { list: sanitized }),
+        setDoc(doc(db, "reviews", "_app_founders"), {
+          list: sanitized,
+          updatedAt: new Date().toISOString()
+        }, { merge: true })
+      ]));
       setFirestorePermissionError(false);
     } catch (e) {
       handleFirestoreWriteCatch(e, "founders");
     } finally {
-      setTimeout(() => { writeLockRef.current["founders"] = false; }, 1000);
+      setTimeout(() => { writeLockRef.current["founders"] = false; }, 2500);
     }
   };
 
@@ -1593,17 +1606,20 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     collectionsRef.current = sanitized;
     safeStorage.setItem("ruh-collections", JSON.stringify(sanitized));
     try {
-      await ensureAdminAuth();
-      setDoc(doc(db, "settings", "collections"), { list: sanitized }).catch(() => {});
-      await withTimeout(setDoc(doc(db, "reviews", "_app_collections"), {
-        list: sanitized,
-        updatedAt: new Date().toISOString()
-      }, { merge: true }));
+      if (!(await requireAdminCloudSession("collections"))) return;
+      await withTimeout(Promise.all([
+        setDoc(doc(db, "settings", "collections"), { list: sanitized }),
+        setDoc(doc(db, "reviews", "_app_collections"), {
+          list: sanitized,
+          updatedAt: new Date().toISOString()
+        }, { merge: true })
+      ]));
       setFirestorePermissionError(false);
+      showToast("Collections synced live to all devices!");
     } catch (e) {
       handleFirestoreWriteCatch(e, "collections");
     } finally {
-      setTimeout(() => { writeLockRef.current["collections"] = false; }, 1000);
+      setTimeout(() => { writeLockRef.current["collections"] = false; }, 2500);
     }
   };
 
@@ -1613,18 +1629,20 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     coverPhotoRef.current = newVal;
     safeStorage.setItem("ruh-cover-photo", newVal);
     try {
-      await ensureAdminAuth();
-      setDoc(doc(db, "settings", "assets"), { coverPhoto: newVal, heroVideoUrl: heroVideoUrlRef.current }, { merge: true }).catch(() => {});
-      await withTimeout(setDoc(doc(db, "reviews", "_app_assets"), {
-        coverPhoto: newVal,
-        heroVideoUrl: heroVideoUrlRef.current,
-        updatedAt: new Date().toISOString()
-      }, { merge: true }));
+      if (!(await requireAdminCloudSession("cover photo"))) return;
+      await withTimeout(Promise.all([
+        setDoc(doc(db, "settings", "assets"), { coverPhoto: newVal, heroVideoUrl: heroVideoUrlRef.current }, { merge: true }),
+        setDoc(doc(db, "reviews", "_app_assets"), {
+          coverPhoto: newVal,
+          heroVideoUrl: heroVideoUrlRef.current,
+          updatedAt: new Date().toISOString()
+        }, { merge: true })
+      ]));
       setFirestorePermissionError(false);
     } catch (e) {
       handleFirestoreWriteCatch(e, "cover photo");
     } finally {
-      setTimeout(() => { writeLockRef.current["assets"] = false; }, 1000);
+      setTimeout(() => { writeLockRef.current["assets"] = false; }, 2500);
     }
   };
 
@@ -1635,20 +1653,22 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     safeStorage.setItem("ruh-hero-video-url", newVal);
     setHeroMode('video');
     try {
-      await ensureAdminAuth();
-      setDoc(doc(db, "settings", "assets"), { coverPhoto: coverPhotoRef.current, heroVideoUrl: newVal }, { merge: true }).catch(() => {});
-      await withTimeout(setDoc(doc(db, "reviews", "_app_assets"), {
-        coverPhoto: coverPhotoRef.current,
-        heroVideoUrl: newVal,
-        heroMediaType: 'video',
-        updatedAt: new Date().toISOString()
-      }, { merge: true }));
+      if (!(await requireAdminCloudSession("hero video"))) return;
+      await withTimeout(Promise.all([
+        setDoc(doc(db, "settings", "assets"), { coverPhoto: coverPhotoRef.current, heroVideoUrl: newVal }, { merge: true }),
+        setDoc(doc(db, "reviews", "_app_assets"), {
+          coverPhoto: coverPhotoRef.current,
+          heroVideoUrl: newVal,
+          heroMediaType: 'video',
+          updatedAt: new Date().toISOString()
+        }, { merge: true })
+      ]));
       await updateSiteSettings(prev => ({ ...prev, heroMediaType: 'video' }));
       setFirestorePermissionError(false);
     } catch (e) {
       handleFirestoreWriteCatch(e, "hero video");
     } finally {
-      setTimeout(() => { writeLockRef.current["assets"] = false; }, 1000);
+      setTimeout(() => { writeLockRef.current["assets"] = false; }, 2500);
     }
   };
 
@@ -1668,33 +1688,42 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     productsRef.current = sanitized;
     safeStorage.setItem("ruh-products", JSON.stringify(sanitized));
     try {
-      await ensureAdminAuth();
+      if (!(await requireAdminCloudSession("products"))) return;
       const prevMap = new Map(previousProducts.map(p => [p.id, JSON.stringify(p)]));
       const currentIds = new Set(sanitized.map(p => p.id));
       const deletedIds = previousProducts.filter(p => !currentIds.has(p.id)).map(p => p.id);
       const changedProducts = sanitized.filter(p => prevMap.get(p.id) !== JSON.stringify(p));
 
-      const ops: Promise<any>[] = [];
+      const primaryOps: Promise<any>[] = [];
+      const mirrorOps: Promise<any>[] = [];
       for (const id of deletedIds) {
-        ops.push(deleteDoc(doc(db, "products", id)).catch(() => {}));
-        ops.push(deleteDoc(doc(db, "reviews", `prod_${id}`)).catch(() => {}));
+        primaryOps.push(withTimeout(deleteDoc(doc(db, "products", id))));
+        mirrorOps.push(deleteDoc(doc(db, "reviews", `prod_${id}`)).catch(() => {}));
       }
       for (const p of changedProducts) {
         if (estimateJsonBytes(p) > MAX_FIRESTORE_DOC_BYTES) {
           showToast(`"${p.name}" exceeds Firestore's 1MB limit. Use smaller images or image URLs.`, "warning");
           continue;
         }
-        ops.push(withTimeout(setDoc(doc(db, "products", p.id), p)));
-        ops.push(setDoc(doc(db, "reviews", `prod_${p.id}`), { ...p, _isProduct: true }, { merge: true }).catch(() => {}));
+        primaryOps.push(withTimeout(setDoc(doc(db, "products", p.id), p)));
+        mirrorOps.push(setDoc(doc(db, "reviews", `prod_${p.id}`), { ...p, _isProduct: true }, { merge: true }).catch(() => {}));
       }
-      if (ops.length > 0) {
-        await Promise.all(ops);
+      if (primaryOps.length > 0) {
+        await Promise.all(primaryOps);
+      }
+      if (mirrorOps.length > 0) {
+        await Promise.allSettled(mirrorOps);
       }
       setFirestorePermissionError(false);
+      if (deletedIds.length > 0) {
+        showToast(`Deleted ${deletedIds.length} product(s) from database & synced to all devices.`);
+      } else if (changedProducts.length > 0) {
+        showToast(`Saved ${changedProducts.length} product update(s) & synced live to all devices.`);
+      }
     } catch (e) {
       handleFirestoreWriteCatch(e, "products");
     } finally {
-      setTimeout(() => { writeLockRef.current["products"] = false; }, 1000);
+      setTimeout(() => { writeLockRef.current["products"] = false; }, 2500);
     }
   };
 
@@ -1712,29 +1741,33 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     blogArticlesRef.current = sanitized;
     safeStorage.setItem("ruh-blog-articles", JSON.stringify(sanitized));
     try {
-      await ensureAdminAuth();
+      if (!(await requireAdminCloudSession("blog articles"))) return;
       const prevMap = new Map(previousBlogs.map(b => [b.id, JSON.stringify(b)]));
       const currentIds = new Set(sanitized.map(b => b.id));
       const deletedIds = previousBlogs.filter(b => !currentIds.has(b.id)).map(b => b.id);
       const changedBlogs = sanitized.filter(b => prevMap.get(b.id) !== JSON.stringify(b));
 
-      const ops: Promise<any>[] = [];
+      const primaryOps: Promise<any>[] = [];
+      const mirrorOps: Promise<any>[] = [];
       for (const id of deletedIds) {
-        ops.push(deleteDoc(doc(db, "blogArticles", id)).catch(() => {}));
-        ops.push(deleteDoc(doc(db, "reviews", `blog_${id}`)).catch(() => {}));
+        primaryOps.push(withTimeout(deleteDoc(doc(db, "blogArticles", id))));
+        mirrorOps.push(deleteDoc(doc(db, "reviews", `blog_${id}`)).catch(() => {}));
       }
       for (const b of changedBlogs) {
-        ops.push(withTimeout(setDoc(doc(db, "blogArticles", b.id), b)));
-        ops.push(setDoc(doc(db, "reviews", `blog_${b.id}`), { ...b, _isBlog: true }, { merge: true }).catch(() => {}));
+        primaryOps.push(withTimeout(setDoc(doc(db, "blogArticles", b.id), b)));
+        mirrorOps.push(setDoc(doc(db, "reviews", `blog_${b.id}`), { ...b, _isBlog: true }, { merge: true }).catch(() => {}));
       }
-      if (ops.length > 0) {
-        await Promise.all(ops);
+      if (primaryOps.length > 0) {
+        await Promise.all(primaryOps);
+      }
+      if (mirrorOps.length > 0) {
+        await Promise.allSettled(mirrorOps);
       }
       setFirestorePermissionError(false);
     } catch (e) {
       handleFirestoreWriteCatch(e, "blogs");
     } finally {
-      setTimeout(() => { writeLockRef.current["blogs"] = false; }, 1000);
+      setTimeout(() => { writeLockRef.current["blogs"] = false; }, 2500);
     }
   };
 
@@ -1752,29 +1785,33 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     couponsRef.current = sanitized;
     safeStorage.setItem("ruh-coupons", JSON.stringify(sanitized));
     try {
-      await ensureAdminAuth();
+      if (!(await requireAdminCloudSession("coupons"))) return;
       const prevMap = new Map(previousCoupons.map(c => [c.code, JSON.stringify(c)]));
       const currentCodes = new Set(sanitized.map(c => c.code));
       const deletedCodes = previousCoupons.filter(c => !currentCodes.has(c.code)).map(c => c.code);
       const changedCoupons = sanitized.filter(c => prevMap.get(c.code) !== JSON.stringify(c));
 
-      const ops: Promise<any>[] = [];
+      const primaryOps: Promise<any>[] = [];
+      const mirrorOps: Promise<any>[] = [];
       for (const code of deletedCodes) {
-        ops.push(deleteDoc(doc(db, "coupons", code)).catch(() => {}));
-        ops.push(deleteDoc(doc(db, "reviews", `coupon_${code}`)).catch(() => {}));
+        primaryOps.push(withTimeout(deleteDoc(doc(db, "coupons", code))));
+        mirrorOps.push(deleteDoc(doc(db, "reviews", `coupon_${code}`)).catch(() => {}));
       }
       for (const c of changedCoupons) {
-        ops.push(withTimeout(setDoc(doc(db, "coupons", c.code), c)));
-        ops.push(setDoc(doc(db, "reviews", `coupon_${c.code}`), { ...c, _isCoupon: true }, { merge: true }).catch(() => {}));
+        primaryOps.push(withTimeout(setDoc(doc(db, "coupons", c.code), c)));
+        mirrorOps.push(setDoc(doc(db, "reviews", `coupon_${c.code}`), { ...c, _isCoupon: true }, { merge: true }).catch(() => {}));
       }
-      if (ops.length > 0) {
-        await Promise.all(ops);
+      if (primaryOps.length > 0) {
+        await Promise.all(primaryOps);
+      }
+      if (mirrorOps.length > 0) {
+        await Promise.allSettled(mirrorOps);
       }
       setFirestorePermissionError(false);
     } catch (e) {
       handleFirestoreWriteCatch(e, "coupons");
     } finally {
-      setTimeout(() => { writeLockRef.current["coupons"] = false; }, 1000);
+      setTimeout(() => { writeLockRef.current["coupons"] = false; }, 2500);
     }
   };
 
@@ -1792,11 +1829,14 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     reviewsRef.current = sanitized;
     safeStorage.setItem("ruh-reviews", JSON.stringify(sanitized));
     try {
-      await ensureAdminAuth();
       const prevMap = new Map(previousReviews.map(r => [r.id, JSON.stringify(r)]));
       const currentIds = new Set(sanitized.map(r => r.id));
       const deletedIds = previousReviews.filter(r => !currentIds.has(r.id)).map(r => r.id);
       const changedReviews = sanitized.filter(r => prevMap.get(r.id) !== JSON.stringify(r));
+
+      if (deletedIds.length > 0 || changedReviews.some(r => prevMap.has(r.id))) {
+        if (!(await requireAdminCloudSession("reviews"))) return;
+      }
 
       const ops: Promise<any>[] = [];
       for (const id of deletedIds) {
@@ -1812,7 +1852,7 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     } catch (e) {
       handleFirestoreWriteCatch(e, "reviews");
     } finally {
-      setTimeout(() => { writeLockRef.current["reviews"] = false; }, 1000);
+      setTimeout(() => { writeLockRef.current["reviews"] = false; }, 2500);
     }
   };
 
@@ -1833,7 +1873,7 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     }
 
     try {
-      await ensureAdminAuth().catch(() => null);
+      if (!(await requireAdminCloudSession("orders"))) return;
       const prevMap = new Map(previousOrders.map(o => [o.id, JSON.stringify(o)]));
       const currentIds = new Set(sanitized.map(o => o.id));
       const deletedIds = previousOrders.filter(o => !currentIds.has(o.id)).map(o => o.id);
@@ -1841,10 +1881,10 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
 
       const ops: Promise<any>[] = [];
       for (const id of deletedIds) {
-        ops.push(deleteDoc(doc(db, "orders", id)).catch(() => {}));
+        ops.push(withTimeout(deleteDoc(doc(db, "orders", id))));
       }
       for (const o of changedOrders) {
-        ops.push(withTimeout(setDoc(doc(db, "orders", o.id), o)).catch(() => {}));
+        ops.push(withTimeout(setDoc(doc(db, "orders", o.id), o)));
       }
       if (ops.length > 0) {
         await Promise.all(ops);
@@ -1853,7 +1893,7 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     } catch (e) {
       handleFirestoreWriteCatch(e, "orders");
     } finally {
-      setTimeout(() => { writeLockRef.current["orders"] = false; }, 1000);
+      setTimeout(() => { writeLockRef.current["orders"] = false; }, 2500);
     }
   };
 

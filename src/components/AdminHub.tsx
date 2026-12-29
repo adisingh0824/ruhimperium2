@@ -43,11 +43,10 @@ import {
 import { Product, Order, Coupon, SiteSettings, BlogArticle, Collection, Founder, Review, MapSpot, FAQItem, getEmbedVideoUrl, isEmbedIframe, extractYouTubeId } from "../types";
 import { PRODUCTS, BLOG_ARTICLES } from "../data/mockData";
 import { compressImageFile } from "../utils/imageCompress";
-import { storage, db, auth, withTimeout } from "../config/firebase";
+import { storage, db, auth, withTimeout, ensureAdminAuth, signInAdminFirebase, isAdminFirebaseEmail } from "../config/firebase";
 import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
 import { doc, setDoc, onSnapshot } from "firebase/firestore";
-import { signOut as firebaseSignOut, signInWithEmailAndPassword } from "firebase/auth";
-import { ensureAdminAuth } from "../config/firebase";
+import { signOut as firebaseSignOut, onAuthStateChanged } from "firebase/auth";
 import { uploadVideoFile } from "../utils/mediaUpload";
 import InvoiceBill from "./InvoiceBill";
 import { safeStorage } from "../App";
@@ -168,14 +167,34 @@ export default function AdminHub({
     setIsSiteDirty(true);
   };
 
+  // Track live Firebase Auth session so we know immediately whether Firestore writes are authorized
+  const [firebaseUserEmail, setFirebaseUserEmail] = useState<string | null>(() =>
+    isAdminFirebaseEmail(auth.currentUser?.email) ? (auth.currentUser?.email ?? null) : null
+  );
+  const [reconnectPassword, setReconnectPassword] = useState("");
+  const [reconnectError, setReconnectError] = useState("");
+  const [isReconnecting, setIsReconnecting] = useState(false);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setFirebaseUserEmail(user && isAdminFirebaseEmail(user.email) ? (user.email ?? null) : null);
+    });
+    return () => unsub();
+  }, []);
+
+  const parentSetSiteSettingsRef = useRef(parentSetSiteSettings);
+  const parentSetFoundersRef = useRef(parentSetFounders);
+  useEffect(() => { parentSetSiteSettingsRef.current = parentSetSiteSettings; }, [parentSetSiteSettings]);
+  useEffect(() => { parentSetFoundersRef.current = parentSetFounders; }, [parentSetFounders]);
+
   // Real-time automatic live synchronization: any change made by admin is pushed to Firestore live
   useEffect(() => {
     if (isSiteDirty && isAdminLoggedIn) {
       const timer = setTimeout(async () => {
         try {
           setIsSaving(true);
-          await parentSetSiteSettings(localSiteSettings);
-          await parentSetFounders(localFounders);
+          await parentSetSiteSettingsRef.current(localSiteSettings);
+          await parentSetFoundersRef.current(localFounders);
           setIsSiteDirty(false);
           setSaveSuccess(true);
           setTimeout(() => setSaveSuccess(false), 2500);
@@ -187,17 +206,41 @@ export default function AdminHub({
       }, 700);
       return () => clearTimeout(timer);
     }
-  }, [localSiteSettings, localFounders, isSiteDirty, isAdminLoggedIn, parentSetSiteSettings, parentSetFounders]);
+  }, [localSiteSettings, localFounders, isSiteDirty, isAdminLoggedIn]);
 
   // Keep Firebase Auth synchronized whenever admin is logged in so Firestore rules accept operations
   useEffect(() => {
     if (isAdminLoggedIn && !auth.currentUser) {
-      // Use ensureAdminAuth which reads credentials only from env vars — never hardcoded
-      import("../config/firebase").then(({ ensureAdminAuth }) => {
-        ensureAdminAuth().catch(() => {});
-      });
+      ensureAdminAuth().then((u) => {
+        if (u && isAdminFirebaseEmail(u.email)) {
+          setFirebaseUserEmail(u.email ?? null);
+        }
+      }).catch(() => {});
     }
   }, [isAdminLoggedIn]);
+
+  const handleReconnectFirebaseAuth = async (e: FormEvent) => {
+    e.preventDefault();
+    setReconnectError("");
+    if (!reconnectPassword.trim()) {
+      setReconnectError("Please enter your admin password.");
+      return;
+    }
+    setIsReconnecting(true);
+    try {
+      const user = await signInAdminFirebase(email || defaultAdminEmail, reconnectPassword);
+      if (user && isAdminFirebaseEmail(user.email)) {
+        setFirebaseUserEmail(user.email ?? null);
+        setReconnectPassword("");
+      } else {
+        setReconnectError("Invalid Firebase admin password. Please retry.");
+      }
+    } catch (err: any) {
+      setReconnectError(err?.message || "Unable to sign into Firebase Auth.");
+    } finally {
+      setIsReconnecting(false);
+    }
+  };
 
   const handleSaveAllSiteChanges = async () => {
     setIsSaving(true);
@@ -431,26 +474,13 @@ export default function AdminHub({
         });
 
       if (matchFound) {
+        // Await Firebase Auth sign-in before entering dashboard so all edits & deletes immediately sync to Firestore
+        const signedInUser = await signInAdminFirebase(inputEmail, inputPassword);
+        if (signedInUser && isAdminFirebaseEmail(signedInUser.email)) {
+          setFirebaseUserEmail(signedInUser.email ?? null);
+        }
         setIsAdminLoggedIn(true);
         safeStorage.setItem("ruh-admin-logged-in", "true");
-        // Sign in with Firebase Auth so Firestore security rules see a valid request.auth token.
-        // We try both the canonical admin account and the sadityasingh7990@gmail.com account.
-        const firebaseAuthCandidates = [
-          { email: "admin@ruhimperium.com", password: "Adi19983@@" },
-          { email: "sadityasingh7990@gmail.com", password: inputPassword },
-          { email: "sadityasingh7990@gmail.com", password: "Adi19983@@" },
-        ];
-        (async () => {
-          for (const candidate of firebaseAuthCandidates) {
-            try {
-              await signInWithEmailAndPassword(auth, candidate.email, candidate.password);
-              console.log("[Auth] Firebase signed in as", candidate.email);
-              break;
-            } catch {
-              // try next candidate silently
-            }
-          }
-        })();
       } else {
         setLoginError("Invalid Executive Credentials. Access Denied.");
       }
@@ -1037,23 +1067,71 @@ export default function AdminHub({
             {/* Core Tab Screen View */}
             <div className="flex-1 overflow-y-auto p-6 sm:p-8 bg-white flex flex-col justify-between">
               
+              {/* Cloud Sync Authentication Warning Banner (prevents silent local-only edits) */}
+              {(!firebaseUserEmail || firestorePermissionError) && (
+                <div className="mb-5 p-4 rounded-xl border-2 border-amber-400 bg-amber-50 text-amber-950">
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                    <div>
+                      <h4 className="text-xs font-mono font-bold uppercase tracking-wider text-amber-900">
+                        ⚠️ Cloud Sync Disconnected — Edits &amp; Deletes Won&apos;t Sync to Other Devices Yet
+                      </h4>
+                      <p className="text-[11px] text-amber-800 mt-0.5">
+                        Your browser remembered your Admin Hub toggle, but Firebase cloud write auth needs your admin password to publish changes live.
+                      </p>
+                    </div>
+                    <form onSubmit={handleReconnectFirebaseAuth} className="flex flex-wrap items-center gap-2 shrink-0">
+                      <input
+                        type="password"
+                        placeholder="Admin password"
+                        value={reconnectPassword}
+                        onChange={(e) => setReconnectPassword(e.target.value)}
+                        className="px-3 py-1.5 bg-white border border-amber-300 rounded-lg text-xs text-stone-900 focus:outline-none focus:ring-1 focus:ring-amber-500"
+                      />
+                      <button
+                        type="submit"
+                        disabled={isReconnecting}
+                        className="px-3 py-1.5 bg-amber-700 hover:bg-amber-800 text-white text-[10px] font-mono uppercase tracking-wider rounded-lg cursor-pointer disabled:opacity-60"
+                      >
+                        {isReconnecting ? "Connecting..." : "Connect Cloud Sync"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsAdminLoggedIn(false);
+                          safeStorage.removeItem("ruh-admin-logged-in");
+                          firebaseSignOut(auth).catch(() => {});
+                        }}
+                        className="px-2.5 py-1.5 bg-white hover:bg-amber-100 border border-amber-300 text-amber-900 text-[10px] font-mono uppercase tracking-wider rounded-lg cursor-pointer"
+                      >
+                        Re-Login
+                      </button>
+                    </form>
+                  </div>
+                  {reconnectError && (
+                    <p className="text-[11px] text-red-700 font-medium mt-2">{reconnectError}</p>
+                  )}
+                </div>
+              )}
+
               {/* Database Real-Time Status & Rules Assistant */}
               <div className="mb-6 p-4 rounded-xl border border-sand-200 bg-sand-50/70">
                 <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5">
                     <span className="relative flex h-2.5 w-2.5">
-                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                      <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500"></span>
+                      <span className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${firebaseUserEmail && !firestorePermissionError ? "bg-emerald-400" : "bg-amber-400"}`}></span>
+                      <span className={`relative inline-flex rounded-full h-2.5 w-2.5 ${firebaseUserEmail && !firestorePermissionError ? "bg-emerald-500" : "bg-amber-500"}`}></span>
                     </span>
                     <div>
                       <div className="flex items-center gap-2">
                         <Database className="w-3.5 h-3.5 text-sand-700" />
                         <h4 className="text-[11px] font-mono font-bold uppercase tracking-wider text-sand-800">
-                          Database Status: Real-Time Live Sync Active
+                          {firebaseUserEmail && !firestorePermissionError
+                            ? `Database Status: Live Sync Connected (${firebaseUserEmail})`
+                            : "Database Status: Local Only (Connect Cloud Sync Above)"}
                         </h4>
                       </div>
                       <p className="text-[10px] text-sand-500 font-light mt-0.5">
-                        Dual-channel live sync ensures all product, price, video, and setting changes broadcast to all online visitors across every device.
+                        All product, price, video, and setting updates/deletes sync directly via Firestore to every device in real time.
                       </p>
                     </div>
                   </div>
