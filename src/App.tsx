@@ -159,6 +159,10 @@ export function normalizeProduct(raw: any, fallbackId?: string): Product | null 
   if (!raw || typeof raw !== "object") return null;
   const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : (fallbackId || "");
   if (!id) return null;
+  if (typeof raw.name !== "string" || !raw.name.trim()) {
+    const defaultMatch = PRODUCTS.find((p) => p.id === id);
+    return defaultMatch ? normalizeProduct(defaultMatch, id) : null;
+  }
   const price = Number(raw.price) || 0;
   const salePrice = Number(raw.salePrice ?? price) || 0;
   const size = typeof raw.size === "string" ? raw.size : "";
@@ -1022,7 +1026,7 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
   useEffect(() => { heroVideoUrlRef.current = heroVideoUrl; }, [heroVideoUrl]);
 
   const handleFirestoreError = (label: string, err: any) => {
-    if (isAdminLoggedInRef.current && (err?.code === 'permission-denied' || err?.message?.includes('permission'))) {
+    if (label !== "faqs" && isAdminLoggedInRef.current && (err?.code === 'permission-denied' || err?.message?.includes('permission'))) {
       setFirestorePermissionError(true);
     }
     console.warn(`[Firestore] ${label} error (non-fatal):`, err);
@@ -1196,15 +1200,23 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
         const list: Review[] = [];
         const liveProducts: Product[] = [];
         snap.forEach((d) => {
-          // Never allow order documents or private data in reviews
-          if (d.id.startsWith("_app_") || d.id.startsWith("order_")) return;
+          // Never allow internal/non-review documents in reviews list
+          if (
+            d.id.startsWith("_app_") ||
+            d.id.startsWith("order_") ||
+            d.id.startsWith("coupon_") ||
+            d.id.startsWith("blog_") ||
+            d.id.startsWith("test_")
+          ) return;
           const data = d.data();
           if (!data || typeof data !== "object") return;
+          if ((data as any)._isOrder || (data as any)._isCoupon || (data as any)._isBlog || (data as any)._test) return;
           if (d.id.startsWith("prod_") || (data as any)._isProduct) {
             const normalized = normalizeProduct(data, d.id.replace(/^prod_/, ""));
             if (normalized) liveProducts.push(normalized);
             return;
           }
+          if (typeof (data as any).author !== "string" || typeof (data as any).text !== "string") return;
           const r = data as Review;
           list.push({ ...r, id: r.id || d.id });
         });
@@ -1515,11 +1527,13 @@ We dispatch all premium monogrammed chests through tier-1 cargo partners (Blueda
     safeStorage.setItem("ruh-site-settings", JSON.stringify(sanitized));
     try {
       await ensureAdminAuth();
-      setDoc(doc(db, "settings", "site"), sanitized).catch(() => {});
-      await withTimeout(setDoc(doc(db, "reviews", "_app_site_settings"), {
-        ...sanitized,
-        updatedAt: new Date().toISOString()
-      }, { merge: true }));
+      await withTimeout(Promise.all([
+        setDoc(doc(db, "settings", "site"), sanitized, { merge: true }),
+        setDoc(doc(db, "reviews", "_app_site_settings"), {
+          ...sanitized,
+          updatedAt: new Date().toISOString()
+        }, { merge: true })
+      ]));
       setFirestorePermissionError(false);
     } catch (e) {
       handleFirestoreWriteCatch(e, "settings");
